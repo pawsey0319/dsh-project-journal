@@ -3387,6 +3387,9 @@ async function resolvePhaseSource(project, phase) {
           if (project === undefined) return json({ error: 'project-missing' }, 404)
           const phase = project.phases.find((item) => item.id === q.get('phaseId'))
           if (phase === undefined) return json({ error: 'phase-missing' }, 404)
+          // 这次请求是否写入了时间（手填或标 done 自动补）。写盘前要据此决定是否留还原点；
+          // 声明在这里是因为提交入口在下面的 else 分支里，备份却在 saveJournal 之前统一做。
+          let wroteTime = false
           if (q.get('action') === 'restore') {
             if (phase.deletedAt !== undefined && phase.deletedAt !== null) {
               delete phase.deletedAt
@@ -3481,13 +3484,18 @@ async function resolvePhaseSource(project, phase) {
               nextEndedAt = value === null ? null : new Date(value).toISOString()
             }
             // 标 done 时若本来没有结束时间，自动补一个——但只在用户没显式提交结束时间时补。
-            if (nextStatus === 'done' && rawEnded === null && nextEndedAt === null) nextEndedAt = new Date().toISOString()
+            // 0.6.4：自动补的时间同样是「这次编辑写进去的时间」，必须一起过倒挂校验，
+            // 否则「未来 startedAt + 标 done」能写出一条倒挂记录（评审判定 F4）。
+            const autoEnded = nextStatus === 'done' && rawEnded === null && nextEndedAt === null
+            if (autoEnded) nextEndedAt = new Date().toISOString()
 
-            // 倒挂校验只在**用户这次提交了时间**时才做。历史数据里已经有 13 条倒挂阶段，
-            // 如果每次编辑都拿「提交后的样子」去校验，那些阶段连改标题都会被拒——
-            // 等于把最需要人工收拾的数据锁死。用户没碰时间，就不是这次编辑该管的事。
-            if (rawStarted !== null || rawEnded !== null) {
-              const startAt = normalizeTimestamp(nextStartedAt)
+            // 倒挂校验只在**这次编辑真的要写时间**时才做：用户提交了时间，或自动补了结束时间。
+            // 历史数据里已经有 13 条倒挂阶段，如果每次编辑都拿「提交后的样子」去校验，
+            // 那些阶段连改标题都会被拒——等于把最需要人工收拾的数据锁死。
+            // 用户没碰时间，就不是这次编辑该管的事。
+            const touchesTime = rawStarted !== null || rawEnded !== null || autoEnded
+            wroteTime = touchesTime
+            if (touchesTime) {              const startAt = normalizeTimestamp(nextStartedAt)
               const endAt = normalizeTimestamp(nextEndedAt)
               // allowInverted=1：维护口。历史数据本身就有倒挂，恢复/搬运那批数据时
               // 必然要写回倒挂值——没有这个口子，连「把数据恢复原样」都做不到。
@@ -3549,6 +3557,16 @@ async function resolvePhaseSource(project, phase) {
             }
           }
           project.updatedAt = new Date().toISOString()
+          // 0.6.4（评审 F2）：时间表单上写着「写前自动备份」，但这里从来没备份过——
+          // 文案承诺了没做的事。手填时间会覆盖既有事实，出事要能回退。
+          // 注意 `backupJournal` 拷贝的是**磁盘上的** journal.json，此时 `saveJournal` 还没跑，
+          // 所以这份快照就是修改前的状态，位置放在这里是对的。
+          if (wroteTime) {
+            if (backupJournal('phase-time') === null) {
+              // 备份失败就不写：宁可这次编辑失败，也不留没有还原点的改动。
+              return json({ error: 'backup-failed', detail: '写前备份失败，已取消这次修改（时间和内容都没写）' }, 500)
+            }
+          }
           saveJournal(state)
           return json({ ok: true })
         }
@@ -3571,6 +3589,17 @@ async function resolvePhaseSource(project, phase) {
               revisions: Array.isArray(phase.revisions) ? phase.revisions.length : 0,
             }, 400)
           }
+          // 0.6.4（评审 F5）：这个口子只为「被污染成 manual=true」的阶段准备。
+          // 一个本来就不是 manual 的阶段（模型署名的 summaryMeta 来自正常总结）
+          // 不该被这里清掉——那会把自动总结的署名抹成 null，评审 probe2 已实测。
+          if (phase.manual !== true) {
+            return json({
+              error: 'not-manual',
+              detail: '这条阶段本来就不是「人工内容」状态，不需要清理；这次没有改动任何字段。',
+              manual: phase.manual ?? null,
+              summaryMeta: phase.summaryMeta ?? null,
+            }, 409)
+          }
           // 安全闸：如果任何一条修订里内容字段真的变了，说明确实有人工编辑，不许清。
           const contentEdited = (Array.isArray(phase.revisions) ? phase.revisions : []).some((rev) => {
             const a = rev?.before ?? {}
@@ -3592,8 +3621,12 @@ async function resolvePhaseSource(project, phase) {
             if (Object.keys(phase.timeMeta).length === 0) phase.timeMeta = null
           }
           project.updatedAt = new Date().toISOString()
+          // 0.6.4（评审 F1）：备份必须在写之前。之前先 `saveJournal` 再 `backupJournal('repair-provenance')`，
+          // 备份拷到的是**修复后**的状态，等于没有还原点；而且返回值被丢弃，备份失败还照样返回 200。
+          if (backupJournal('repair-provenance') === null) {
+            return json({ error: 'backup-failed', detail: '写前备份失败，已取消这次修复（没有改动任何字段）' }, 500)
+          }
           saveJournal(state)
-          backupJournal('repair-provenance')
           return json({ ok: true, before, after: { manual: false, summaryMeta: null, timeMeta: phase.timeMeta ?? null } })
         }
         if (pathname.endsWith('/api/phase/rescan')) {

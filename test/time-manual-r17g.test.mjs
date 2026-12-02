@@ -12,7 +12,7 @@
  */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -46,6 +46,108 @@ const journal = {
         // 专用阶段：只给「毫秒时间戳」那条测试用。测试之间共用阶段会互相污染——
         // 上一版就是这样让「只传一端」那条读到了别的测试写进去的值。
         { id: 'ph-ms', seq: 4, title: '毫秒时间戳专用', summary: '', status: 'done', branchId: 'main', sessions: [], sourceSessionId: null, startedAt: null, endedAt: null, problems: [], nextSteps: [], artifacts: [] },
+        // 专用阶段：维护口 repair-provenance 的两种前置状态。它们必须写在初始夹具里，
+        // 因为 `state` 是 apply() 时一次 loadJournal() 载入内存的——测试中途直接改
+        // journal.json 文件,路由读到的仍是内存里的旧对象(踩过这个坑)。
+        // `ph-contaminated` 复刻真实事故留下的样子：整条阶段被标成人工内容，
+        // 但修订记录里只有时间差异，内容字段一项没动。
+        {
+          id: 'ph-contaminated',
+          seq: 5,
+          title: '被污染成人工内容',
+          summary: '',
+          status: 'done',
+          branchId: 'main',
+          sessions: [],
+          sourceSessionId: null,
+          // 故意用不倒挂的时间：这个夹具要验证的是「来源误标」，不是倒挂计数，
+          // 别让它把 `invertedStarts` 的断言基线抬走（踩过）。
+          startedAt: '2026-02-01T09:00:00.000Z',
+          endedAt: '2026-02-01T10:00:00.000Z',
+          manual: true,
+          summaryMeta: { v: 1, by: 'user', at: now, model: null, provider: null, sessionId: null, seq: null, restoredFrom: null },
+          revisions: [{
+            at: now,
+            by: 'user',
+            before: { title: '被污染成人工内容', summary: '', status: 'done', nextSteps: [], startedAt: BAD_START, endedAt: BAD_END },
+            after: { title: '被污染成人工内容', summary: '', status: 'done', nextSteps: [], startedAt: '2026-02-01T09:00:00.000Z', endedAt: '2026-02-01T10:00:00.000Z' },
+          }],
+          problems: [],
+          nextSteps: [],
+          artifacts: [],
+        },
+        // `ph-model` 是正常总结出来的阶段：没有 manual，署名是模型。
+        // 维护口不许碰它——那会把自动总结的署名抹掉。
+        {
+          id: 'ph-model',
+          seq: 6,
+          title: '模型总结出来的阶段',
+          summary: '由模型归纳',
+          status: 'done',
+          branchId: 'main',
+          sessions: [],
+          sourceSessionId: null,
+          startedAt: '2026-03-01T09:00:00.000Z',
+          endedAt: '2026-03-01T10:00:00.000Z',
+          summaryMeta: { v: 1, by: 'model', at: now, model: 'stub-model', provider: 'company', sessionId: 's3', seq: 12, restoredFrom: null },
+          problems: [],
+          nextSteps: [],
+          artifacts: [],
+        },
+        // 0.6.4 F4/F2/F1 三条回归的专用夹具。必须写在初始夹具里——`state` 是
+        // apply() 时一次 loadJournal() 载入内存的，测试中途改 journal.json 不影响路由。
+        // `ph-future`：开始时间在未来、还没有结束时间，用来验证「标 done 自动补结束时间」
+        // 这条路径也要过倒挂校验。
+        {
+          id: 'ph-future',
+          seq: 7,
+          title: '开始时间在未来',
+          summary: '',
+          status: 'active',
+          branchId: 'main',
+          sessions: [],
+          sourceSessionId: null,
+          startedAt: '2099-01-01T00:00:00.000Z',
+          endedAt: null,
+          problems: [],
+          nextSteps: [],
+          artifacts: [],
+        },
+        // `ph-backup`：干净阶段，用来验证「动时间才备份、只改标题不备份」。
+        {
+          id: 'ph-backup',
+          seq: 8,
+          title: '备份时机验证',
+          summary: '',
+          status: 'active',
+          branchId: 'main',
+          sessions: [],
+          sourceSessionId: null,
+          startedAt: '2026-04-01T09:00:00.000Z',
+          endedAt: null,
+          problems: [],
+          nextSteps: [],
+          artifacts: [],
+        },
+        // `ph-contaminated-2`：与 ph-contaminated 同形，但保留不被前面的测试消耗，
+        // 用来验证 repair-provenance 的备份是**修复前**的状态（评审 F1）。
+        {
+          id: 'ph-contaminated-2',
+          seq: 9,
+          title: '被污染成人工内容二',
+          summary: '',
+          status: 'done',
+          branchId: 'main',
+          sessions: [],
+          sourceSessionId: null,
+          startedAt: '2026-02-01T09:00:00.000Z',
+          endedAt: '2026-02-01T10:00:00.000Z',
+          manual: true,
+          summaryMeta: { v: 1, by: 'user', at: now, model: null, provider: null, sessionId: null, seq: null, restoredFrom: null },
+          problems: [],
+          nextSteps: [],
+          artifacts: [],
+        },
       ],
     },
   },
@@ -311,13 +413,71 @@ test('repair-provenance：确认前不动作，确认后清掉误标的 manual/�
 })
 
 test('repair-provenance：只有时间被改过的阶段可以清来源', async () => {
-  // ph-ms 已被上一条测试改成 manual，这里先复原成「只动过时间」的样子：
-  // 直接写回内容相同的标题（不会新增内容差异），再清来源。
-  const cleared = await call('/api/phase/repair-provenance?projectId=p1&phaseId=ph-none&confirm=1')
+  // 夹具 `ph-contaminated` 复刻真实事故留下的样子：整条阶段被标成人工内容，
+  // 但修订记录里内容字段一项没变、只有时间差异 → 属于「误标」，允许清。
+  const cleared = await call('/api/phase/repair-provenance?projectId=p1&phaseId=ph-contaminated&confirm=1')
   assert.equal(cleared.status, 200, cleared.text)
   assert.equal(cleared.json.after.manual, false)
   assert.equal(cleared.json.after.summaryMeta, null)
-  const phase = phaseOf('ph-none')
+  const phase = phaseOf('ph-contaminated')
   assert.notEqual(phase.manual, true)
   assert.ok(phase.summaryMeta == null)
+})
+
+test('repair-provenance：本来就不是 manual 的阶段不许被清（会抹掉模型署名）', async () => {
+  // 评审 F5 的 probe2：一个正常总结出来的阶段（manual 未设、summaryMeta 有模型署名），
+  // 如果这里不设「必须本来是 manual」的前置，就会被顺手抹成 null。
+  const res = await call('/api/phase/repair-provenance?projectId=p1&phaseId=ph-model&confirm=1')
+  assert.equal(res.status, 409, res.text)
+  assert.equal(res.json.error, 'not-manual')
+  // 一个字段都不许动。
+  const phase = phaseOf('ph-model')
+  assert.equal(phase.manual, undefined)
+  assert.equal(phase.summaryMeta.by, 'model')
+  assert.equal(phase.summaryMeta.model, 'stub-model')
+})
+
+// —— 0.6.4 评审 F4 / F2 / F1 的回归 ——
+// 三条都要求「内存 state 与磁盘夹具一致」，所以夹具阶段写在文件顶部，测试只做调用与断言。
+
+test('F4：标 done 自动补的结束时间也要过倒挂校验（未来开始 + done 不许写成功）', async () => {
+  const res = await call('/api/phase?projectId=p1&phaseId=ph-future&status=done')
+  assert.equal(res.status, 400, res.text)
+  assert.equal(res.json.error, 'inverted-time')
+  // 被拒绝就不许改任何字段：状态仍是 active，结束时间仍为空。
+  const phase = phaseOf('ph-future')
+  assert.equal(phase.status, 'active')
+  assert.equal(phase.endedAt, null)
+})
+
+test('F2：手填时间前会留一份 phase-time 备份（文案承诺的还原点必须真的存在）', async () => {
+  const count = () => readdirSync(join(DIR, 'backups')).filter((name) => name.startsWith('phase-time-')).length
+  const before = count()
+  const res = await call('/api/phase?projectId=p1&phaseId=ph-backup&startedAt=2026-04-01T10:00:00.000Z')
+  assert.equal(res.status, 200, res.text)
+  assert.equal(count(), before + 1, '动时间必须留一份 phase-time 备份')
+  // 备份内容必须是**修改前**的状态（这是 F1 的同一条要求：备份在写之前）。
+  const latest = readdirSync(join(DIR, 'backups')).filter((name) => name.startsWith('phase-time-')).sort().pop()
+  const snapshot = JSON.parse(readFileSync(join(DIR, 'backups', latest), 'utf8'))
+  const inSnapshot = snapshot.projects.p1.phases.find((item) => item.id === 'ph-backup')
+  assert.equal(inSnapshot.startedAt, '2026-04-01T09:00:00.000Z', '备份里应是改动前的旧值')
+})
+
+test('F2：只改标题不产生 phase-time 备份（否则轮转会把真正需要的还原点刷掉）', async () => {
+  const count = () => readdirSync(join(DIR, 'backups')).filter((name) => name.startsWith('phase-time-')).length
+  const before = count()
+  const res = await call('/api/phase?projectId=p1&phaseId=ph-backup&title=只是改个标题')
+  assert.equal(res.status, 200, res.text)
+  assert.equal(count(), before, '纯内容编辑不该耗掉时间备份的轮转额度')
+})
+
+test('F1：repair-provenance 的备份是修复前的状态（不是修复后）', async () => {
+  const res = await call('/api/phase/repair-provenance?projectId=p1&phaseId=ph-contaminated-2&confirm=1')
+  assert.equal(res.status, 200, res.text)
+  const latest = readdirSync(join(DIR, 'backups')).filter((name) => name.startsWith('repair-provenance-')).sort().pop()
+  assert.ok(latest !== undefined, '必须先留下 repair-provenance 备份')
+  const snapshot = JSON.parse(readFileSync(join(DIR, 'backups', latest), 'utf8'))
+  const inSnapshot = snapshot.projects.p1.phases.find((item) => item.id === 'ph-contaminated-2')
+  assert.equal(inSnapshot.manual, true, '备份里必须是修复前仍为 manual 的样子')
+  assert.equal(inSnapshot.summaryMeta.by, 'user')
 })

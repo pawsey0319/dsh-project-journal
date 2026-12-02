@@ -81,7 +81,23 @@ let loadError = null
  * 时间归一（0.6.0 R17）：所有阶段时间统一成「毫秒数字或 null」。
  * 磁盘上历史数据混着 number 与 ISO 字符串，比较器一律走这里，
  * 绝不再用 String(...).localeCompare() 排序——那会把 ISO 排到 number 之后。
+ *
+ * 0.6.4：给**用户输入**加量级与格式两道闸。上一版为了兑现「接受毫秒时间戳」的文案，
+ * 把任何纯数字串都当毫秒塞进 Number()，于是：
+ *   - `1.5` 走 Date.parse 被解释成「1.5 日」→ 2001-01-04；
+ *   - `2026` 被数字分支当成「2026 毫秒」→ 1970-01-01 00:00:02；
+ *   - `0` 直接是 epoch。
+ * 用户手滑敲个年份就把阶段时间设到 1970 年，比拒绝更糟。现在字符串只认
+ * 「10–13 位整数字符串」或「YYYY-MM-DD 开头的 ISO 形态」，且结果必须落在 2000–2100。
+ *
+ * 注意：**磁盘上读到的 number 保持宽松**（只判 NaN/Infinity）。历史数据里的数值是既成事实，
+ * 读期该原样展示（倒挂另有 `inverted` 提示），不该因为量级可疑就悄悄变成 null——
+ * 那会把「时间未知」和「时间可疑」混为一谈，而且抹掉证据。
  */
+const MIN_PLAUSIBLE_MS = Date.UTC(2000, 0, 1)
+const MAX_PLAUSIBLE_MS = Date.UTC(2100, 0, 1)
+const ISO_LIKE = /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,3})?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/
+
 export function normalizeTimestamp(value) {
   if (typeof value === 'number') return Number.isFinite(value) ? value : null
   if (typeof value === 'string' && value.trim() !== '') {
@@ -89,12 +105,20 @@ export function normalizeTimestamp(value) {
     // 纯数字字符串 = 毫秒时间戳（`Date.parse('1794562787060')` 是 NaN）。
     // 接口文案一直写着「接受 ISO 时间或毫秒时间戳」，但实现只喂了 Date.parse，
     // 于是数字形式被拒——文案比实现宽，属于我们自己没兑现的承诺。
+    // 反过来也不能宽到「什么都收」：位数和量级都要合理，否则 `2026` 会变成 1970 年。
     if (/^-?\d+$/.test(text)) {
+      const digits = text.replace(/^-/, '').length
+      if (digits < 10 || digits > 13) return null
       const numeric = Number(text)
-      return Number.isFinite(numeric) ? numeric : null
+      if (!Number.isFinite(numeric)) return null
+      return numeric >= MIN_PLAUSIBLE_MS && numeric <= MAX_PLAUSIBLE_MS ? numeric : null
     }
-    const parsed = Date.parse(text)
-    return Number.isNaN(parsed) ? null : parsed
+    // ISO 形态白名单：只接受 `YYYY-MM-DD` 开头的日期，别再让 Date.parse
+    // 把「1.5」「March」这类东西自由发挥成年份。
+    if (!ISO_LIKE.test(text)) return null
+    const parsed = Date.parse(text.replace(' ', 'T'))
+    if (Number.isNaN(parsed)) return null
+    return parsed >= MIN_PLAUSIBLE_MS && parsed <= MAX_PLAUSIBLE_MS ? parsed : null
   }
   return null
 }
