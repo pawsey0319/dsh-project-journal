@@ -288,20 +288,109 @@ function etagMatches(header, etag) {
   return raw.split(',').map((item) => item.trim().replace(/^W\//, '')).includes(etag)
 }
 
-function parseModelJson(text) {
+export function parseModelJson(text) {
   let value = String(text ?? '').trim()
   const fence = value.match(/```(?:json)?\s*([\s\S]*?)```/i)
   if (fence !== null) value = fence[1].trim()
   const start = value.indexOf('{')
   const end = value.lastIndexOf('}')
-  if (start === -1 || end === -1 || end <= start) return null
-  try {
-    const parsed = JSON.parse(value.slice(start, end + 1))
-    if (parsed === null || typeof parsed !== 'object' || !Array.isArray(parsed.phases)) return null
-    return parsed
-  } catch {
-    return null
+  if (start === -1) return null
+  if (end > start) {
+    try {
+      const parsed = JSON.parse(value.slice(start, end + 1))
+      if (parsed !== null && typeof parsed === 'object' && Array.isArray(parsed.phases)) return parsed
+    } catch {
+      // 落到下面的抢救逻辑：截断的 JSON 里通常还有完整的阶段对象。
+    }
   }
+  // 2026-12-02：两条长会话的首轮输出是完整句子却「不是合法 JSON」，实测是输出到
+  // 2400 token 上限被硬截断（结尾停在一个字符串或半个对象上）。这种残片里前面的
+  // 阶段对象是完整的，直接判失败等于把已经算出来的结果扔掉、再花一次钱重来。
+  const salvaged = salvageJsonObject(value.slice(start))
+  if (salvaged !== null) return salvaged
+  return null
+}
+
+/**
+ * 把被截断的 JSON 补成可解析的形状：按扫描到的括号栈收尾，末尾的半个键值对丢掉。
+ * 只在 parseModelJson 常规解析失败后调用，宁可少一个阶段，也不要整次总结作废。
+ */
+export function salvageJsonObject(raw) {
+  const text = String(raw ?? '')
+  let inString = false
+  let escaped = false
+  let lastSafe = -1 // 最后一个「可以安全截断」的位置（对象/数组闭合之后）
+  const stack = []
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i]
+    if (inString) {
+      if (escaped) escaped = false
+      else if (ch === '\\') escaped = true
+      else if (ch === '"') inString = false
+      continue
+    }
+    if (ch === '"') inString = true
+    else if (ch === '{' || ch === '[') stack.push(ch)
+    else if (ch === '}' || ch === ']') {
+      stack.pop()
+      if (stack.length >= 1) lastSafe = i
+    }
+  }
+  if (stack.length === 0 && inString === false) return null // 没被截断，是被别的原因判废的
+  // 优先退到最后一个完整的子结构，再从那里补齐容器；退不到就从头补齐。
+  const candidates = []
+  if (lastSafe > 0) candidates.push({ body: text.slice(0, lastSafe + 1), tail: closeWith(text.slice(0, lastSafe + 1)) })
+  candidates.push({ body: text, tail: dropTrailingFragment(text) })
+  for (const { body, tail } of candidates) {
+    const attempt = body + tail
+    try {
+      const parsed = JSON.parse(attempt)
+      if (parsed !== null && typeof parsed === 'object' && Array.isArray(parsed.phases) && parsed.phases.length > 0) {
+        parsed.salvaged = true
+        return parsed
+      }
+    } catch {
+      // 试下一种收尾方式
+    }
+  }
+  return null
+}
+
+/** 按 text 自己未闭合的括号栈补尾巴（不动内容）。 */
+function closeWith(text) {
+  let inString = false
+  let escaped = false
+  const stack = []
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i]
+    if (inString) {
+      if (escaped) escaped = false
+      else if (ch === '\\') escaped = true
+      else if (ch === '"') inString = false
+      continue
+    }
+    if (ch === '"') inString = true
+    else if (ch === '{' || ch === '[') stack.push(ch)
+    else if (ch === '}' || ch === ']') stack.pop()
+  }
+  let out = ''
+  if (inString) out += '"'
+  for (let i = stack.length - 1; i >= 0; i -= 1) out += stack[i] === '{' ? '}' : ']'
+  return out
+}
+
+/** 丢掉末尾那个写了一半的键值对，再补括号。 */
+function dropTrailingFragment(text) {
+  let body = text
+  // 末尾是 `,` / `"key":` / `"半个字符串` 都属于写了一半，砍掉重来。
+  const trimmed = body.replace(/[,\s]+$/, '')
+  const colonTail = trimmed.match(/[,{]\s*"[^"]*"\s*:\s*$/)
+  if (colonTail !== null) body = trimmed.slice(0, colonTail.index) + (colonTail[0].startsWith('{') ? '{' : '')
+  else if (/[,{]\s*"[^"]*$/.test(trimmed)) {
+    const cut = trimmed.search(/[,{]\s*"[^"]*$/)
+    if (cut >= 0) body = trimmed.slice(0, cut) + (trimmed[cut] === '{' ? '{' : '')
+  } else body = trimmed
+  return closeWith(body)
 }
 
 export function apply(ctx) {
@@ -951,7 +1040,9 @@ export function apply(ctx) {
             model: model.model,
             reasoningEffort: 'off',
             temperature: attempt === 0 ? 0.2 : 0,
-            maxTokens: attempt === 0 ? 2400 : 3200,
+            // 0.6.8：2400 对长会话不够——输出撞上限被硬截断，残片解析失败要整次重来。
+            // 上限只是「允许生成多少」，不生成就不计费，所以给足比事后重试便宜得多。
+            maxTokens: attempt === 0 ? 4096 : 6144,
             system: attempt === 0 ? system : `${system}\n\n只输出一个 JSON 对象，不要解释、不要代码块、不要前后缀。`,
             messages: [{ role: 'user', content: [{ type: 'text', text: attempt === 0 ? user : `${user}\n\n上次输出不是合法 JSON。请重新输出且只输出 JSON。` }] }],
             signal: controller.signal,
@@ -985,8 +1076,18 @@ export function apply(ctx) {
       record.lastSummarizedAt = new Date().toISOString()
       record.state = 'done'
       record.attempts = 0
-      record.lastError = null
       record.dirtyAt = null
+      // 抢救式解析（0.6.8）：输出被 token 上限截断时，残片里的阶段仍然落库，
+      // 但绝不能当成功——这条会话结尾那段没被归纳，下次增量总结也拿不到了。
+      // 所以留下可读的说明，界面上标着「部分归纳」，用户可以点重新归纳补全。
+      if (parsed.salvaged === true) {
+        record.truncated = true
+        record.lastError = '模型输出被截断，只归纳了完整的那部分（可点「重新归纳本项目」补全）'
+        note(record.lastError, { sessionId, phases: result.touched.length })
+      } else {
+        record.truncated = false
+        record.lastError = null
+      }
       if (project.locked !== true) {
         try {
           const since = Date.parse(record.createdAt ?? '') || Date.now() - 86400000
@@ -2175,6 +2276,8 @@ async function resolvePhaseSource(project, phase) {
           state: record.state,
           summaryState: sessionSummaryState(record),
           summarized: sessionSummaryState(record) === 'summarized',
+          // 0.6.8：被 token 上限截断的总结——阶段已落库，但结尾那段没归纳。
+          truncated: record.truncated === true,
           lastSummarizedAt: record.lastSummarizedAt,
           cursorSeq: Number.isFinite(record.cursorSeq) ? record.cursorSeq : -1,
           dirtyAt: record.dirtyAt ?? null,

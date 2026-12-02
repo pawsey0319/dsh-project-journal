@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url'
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)))
 // 发布包文件数：改 files[] 或加减 test/locale 文件时同步这里（闸门故意写死，防止悄悄漂移）。
-const EXPECTED_PACK_FILES = 36
+const EXPECTED_PACK_FILES = 37
 const read = (name) => readFileSync(join(root, name), 'utf8')
 const failures = []
 const fail = (message) => { failures.push(message); console.error(`FAIL ${message}`) }

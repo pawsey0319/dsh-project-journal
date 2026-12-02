@@ -2269,10 +2269,14 @@ window.__ModuleLoader__.load({
       const [busy, setBusy] = useState(null)
       const failed = []
       const skipped = []
+      const truncated = []
       for (const project of projects ?? []) {
         for (const session of project.sessions ?? []) {
           if (session.state === 'error') failed.push({ project, session })
           else if (session.state === 'skipped') skipped.push({ project, session })
+          // 0.6.8：被截断的总结是「部分成功」——阶段已落库，但结尾那段没归纳。
+          // 它不该和失败混在一起（那会让人以为这次什么都没记），也不能沉默。
+          else if (session.truncated === true) truncated.push({ project, session })
         }
       }
       if (store.failureDismissed === true) return null
@@ -2302,6 +2306,13 @@ window.__ModuleLoader__.load({
         ),
         skipped.length > 0
           ? h('div', { className: 'pj-sub' }, `已跳过、不会自动重试：${uslice(skipped, 5).map(({ session }) => `${session.title ?? String(session.sessionId).slice(-8)}（${uslice(String(session.lastError ?? '达到重试上限或没有可总结内容'), 40)}）`).join('；')}`)
+          : null,
+        truncated.length > 0
+          ? h('div', { className: 'pj-gap-row', key: 'truncated' },
+            h('span', { className: 'pj-gap-title' }, `部分归纳 ${truncated.length} 个`),
+            h('span', { className: 'pj-sub' }, `模型输出被截断，这些会话结尾的一段没有被归纳：${uslice(truncated.map(({ session }) => session.title ?? String(session.sessionId).slice(-8)), 3).join('、')}。点重新归纳可补全。`),
+            h('button', { className: 'pj-btn ghost', type: 'button', onClick: act('truncated-retry', () => retry(truncated[0]?.session ?? {})) }, '重试第一条'),
+          )
           : null,
         h('div', { className: 'pj-row' },
           h('button', { className: 'pj-btn ghost', type: 'button', onClick: act('failure-dismiss', () => setState({ failureDismissed: true })) }, '本次先不显示'),
