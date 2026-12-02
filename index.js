@@ -312,6 +312,26 @@ export function parseModelJson(text) {
 }
 
 /**
+ * 输出是合法 JSON 对象，但顶层没有 phases —— 说明模型理解对了「输出 JSON」，
+ * 却用错了键名（线上见过 topic/correction/analysis 这几种）。这种情况值得点名重试，
+ * 而不是笼统地说「不是合法 JSON」。
+ */
+export function hasJsonObjectWithoutPhases(text) {
+  const raw = String(text ?? '').trim()
+  const fence = raw.match(/```(?:json)?\s*([\s\S]*?)```/i)
+  const value = fence !== null ? fence[1].trim() : raw
+  const start = value.indexOf('{')
+  const end = value.lastIndexOf('}')
+  if (start === -1 || end <= start) return false
+  try {
+    const parsed = JSON.parse(value.slice(start, end + 1))
+    return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed) && !Array.isArray(parsed.phases)
+  } catch {
+    return false
+  }
+}
+
+/**
  * 把被截断的 JSON 补成可解析的形状：按扫描到的括号栈收尾，末尾的半个键值对丢掉。
  * 只在 parseModelJson 常规解析失败后调用，宁可少一个阶段，也不要整次总结作废。
  */
@@ -1027,10 +1047,14 @@ export function apply(ctx) {
         return
       }
       const { system, user } = buildPrompt(project, digest)
-      // 长会话偶发被截断/夹带解释，重试一次并要求「只输出 JSON」；仍失败才算这次总结失败。
+      // 三次上限：①正常 ②只输出 JSON ③「你给的是 JSON 但没有 phases」时点名纠正。
+      // 第三种是线上实际出现的跑题（把阶段整理答成了「这段对话的主题」），
+      // 笼统的「不是合法 JSON」改不动它——得告诉模型它少了哪个键。
       let parsed = null
       let firstText = ''
-      for (let attempt = 0; attempt < 2; attempt += 1) {
+      let sawWrongShape = false
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        if (attempt === 2 && sawWrongShape !== true) break
         const controller = new AbortController()
         const timer = setTimeout(() => controller.abort(), 120000)
         let text = ''
@@ -1043,8 +1067,18 @@ export function apply(ctx) {
             // 0.6.8：2400 对长会话不够——输出撞上限被硬截断，残片解析失败要整次重来。
             // 上限只是「允许生成多少」，不生成就不计费，所以给足比事后重试便宜得多。
             maxTokens: attempt === 0 ? 4096 : 6144,
-            system: attempt === 0 ? system : `${system}\n\n只输出一个 JSON 对象，不要解释、不要代码块、不要前后缀。`,
-            messages: [{ role: 'user', content: [{ type: 'text', text: attempt === 0 ? user : `${user}\n\n上次输出不是合法 JSON。请重新输出且只输出 JSON。` }] }],
+            system: attempt === 0 ? system : `${system}\n\n只输出一个 JSON 对象，不要解释、不要代码块、不要前后缀；顶层必须且只有 phases 数组。`,
+            messages: [{
+              role: 'user',
+              content: [{
+                type: 'text',
+                text: attempt === 0
+                  ? user
+                  : attempt === 1
+                    ? `${user}\n\n上次输出不是合法 JSON。请重新输出且只输出 JSON。`
+                    : `${user}\n\n上次输出是合法 JSON，但顶层没有 phases 数组（它用了别的键名）。请只输出 {"phases":[…] } 这个形状，不要输出主题、纠正说明或任何其他字段。`,
+              }],
+            }],
             signal: controller.signal,
             purpose: 'project-journal',
           })
@@ -1058,8 +1092,13 @@ export function apply(ctx) {
         if (attempt === 0) firstText = text
         parsed = parseModelJson(text)
         if (parsed !== null) break
+        sawWrongShape = hasJsonObjectWithoutPhases(text)
+        if (attempt === 0) note('总结输出解析失败', { sessionId, chars: text.length, wrongShape: sawWrongShape })
       }
       if (parsed === null) {
+        // 把首轮输出的开头留在信标里（只在内存环形缓冲，不落盘）：只报「不是合法 JSON」
+        // 等于让人猜模型到底说了什么，排障时还得自己复现一遍。
+        note('总结输出无法解析', { sessionId, chars: firstText.length, preview: firstText.slice(0, 240) })
         throw new Error(`模型输出不是合法 JSON（已重试一次，首轮 ${firstText.length} 字）`)
       }
       const result = applySummary(state, {

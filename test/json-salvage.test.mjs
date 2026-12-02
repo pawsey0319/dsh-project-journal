@@ -43,3 +43,14 @@ test('抢救出来的对象必须能通过 applySummary 的字段校验（phases
   assert.ok(Array.isArray(parsed.phases))
   assert.equal(typeof parsed.phases[0].title, 'string')
 })
+
+// 线上另一条失败：输出是**合法** JSON，但顶层用了 topic/correction 而不是 phases。
+// 笼统的「不是合法 JSON」纠正不了它，得点名「缺 phases 数组」。
+test('hasJsonObjectWithoutPhases 认出「合法但键名不对」', async () => {
+  const { hasJsonObjectWithoutPhases } = await import('../index.js')
+  assert.equal(hasJsonObjectWithoutPhases('{"topic":"SSD","correction":{"a":1}}'), true)
+  assert.equal(hasJsonObjectWithoutPhases('```json\n{"phases":[{"title":"A"}]}\n```'), false)
+  assert.equal(hasJsonObjectWithoutPhases('{"phases":[]}'), false)
+  assert.equal(hasJsonObjectWithoutPhases('不是 JSON'), false)
+  assert.equal(hasJsonObjectWithoutPhases('被截断了 {"topic":"SSD","corr'), false)
+})
