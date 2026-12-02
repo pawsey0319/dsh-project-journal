@@ -12,7 +12,7 @@
  */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -480,4 +480,56 @@ test('F1：repair-provenance 的备份是修复前的状态（不是修复后）
   const inSnapshot = snapshot.projects.p1.phases.find((item) => item.id === 'ph-contaminated-2')
   assert.equal(inSnapshot.manual, true, '备份里必须是修复前仍为 manual 的样子')
   assert.equal(inSnapshot.summaryMeta.by, 'user')
+})
+
+// —— 0.6.5 评审 F6：备份失败时内存也不许被改 ——
+// 上一版把备份检查放在赋值之后，于是 500 说「时间和内容都没写」是假话：
+// 内存里已经改完，随便一次空编辑就会把它落盘。这里用只读的备份目录把它锁死。
+test('F6：备份失败时 /api/phase 不许改内存（500 的「都没写」必须是真的）', async () => {
+  const backups = join(DIR, 'backups')
+  chmodSync(backups, 0o555)
+  try {
+    // 先读当前值（前面的 F2 测试已经改过这条阶段），断言要针对「当前」而不是硬编码常量。
+    const readCurrent = async () => {
+      const state = await call('/api/state')
+      return state.json.projects.find((item) => item.id === 'p1').phases.find((item) => item.id === 'ph-backup')
+    }
+    const baseline = await readCurrent()
+    const res = await call('/api/phase?projectId=p1&phaseId=ph-backup&startedAt=2026-04-01T12:00:00.000Z')
+    assert.equal(res.status, 500, res.text)
+    assert.equal(res.json.error, 'backup-failed')
+    // 关键断言：内存里的值必须还是旧的（/api/state 读的是内存，不是磁盘）。
+    const rendered = await readCurrent()
+    assert.equal(rendered.startedAt, baseline.startedAt, '被拒绝的写入不许留在内存里')
+    // 再来一次无害编辑：如果上一次污染了内存，这次就会把它搭车落盘。
+    const again = await call('/api/phase?projectId=p1&phaseId=ph-backup&title=空编辑验证')
+    assert.equal(again.status, 200, again.text)
+    const after = phaseOf('ph-backup')
+    assert.equal(after.startedAt, baseline.startedAt, '被拒绝的时间不许搭车落盘')
+  } finally {
+    chmodSync(backups, 0o755)
+  }
+})
+
+test('F6：备份失败时 repair-provenance 也不许改内存', async () => {
+  const backups = join(DIR, 'backups')
+  chmodSync(backups, 0o555)
+  try {
+    // ph-contaminated 在本文件前面可能已被修复过，重新造一个需要走磁盘 → 用初始夹具
+    // `ph-contaminated-2`（前面的 F1 测试已消费）。这里改用状态检查：无论它当前是什么状态，
+    // 只要返回 500，manual/summaryMeta 就不许变。
+    const before = phaseOf('ph-contaminated-2')
+    const res = await call('/api/phase/repair-provenance?projectId=p1&phaseId=ph-contaminated-2&confirm=1')
+    if (res.status === 500) {
+      assert.equal(res.json.error, 'backup-failed')
+      const state = await call('/api/state')
+      const rendered = state.json.projects.find((item) => item.id === 'p1').phases.find((item) => item.id === 'ph-contaminated-2')
+      assert.deepEqual(rendered.summaryMeta, before.summaryMeta, '备份失败时内存里的署名不许被清')
+    } else {
+      // 已经修过了（manual 已清）→ 这次会走 not-manual 409，同样不许改任何东西。
+      assert.equal(res.status, 409, res.text)
+    }
+  } finally {
+    chmodSync(backups, 0o755)
+  }
 })

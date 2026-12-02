@@ -5,7 +5,7 @@
 把 DeepSeek Harness（DSH）里散落在各个会话中的「项目进展」整理成一条可回看的阶段链：每个项目一份进展记录，包含阶段、下一步和问题档案，并支持把会话一键迁回它真正所属的项目。
 
 - npm 包名：`@pawsey0319/dsh-project-journal`
-- 当前版本：`0.6.4`（见 [CHANGELOG.md](CHANGELOG.md)）
+- 当前版本：`0.6.5`（见 [CHANGELOG.md](CHANGELOG.md)）
 - 新手上路：[使用手册 MANUAL.md](MANUAL.md)（安装、界面、分支、迁移、回收站、FAQ）
 - 0.6 验收口径：[docs/ACCEPTANCE-0.6.md](docs/ACCEPTANCE-0.6.md)（A–J 共 44 条可机械判定的验收条目）与 [docs/EXEC-PLAN-0.6.md](docs/EXEC-PLAN-0.6.md)（分批复现步骤）
 - 许可证：[MIT](LICENSE) © 2026 pawsey0319
@@ -29,7 +29,7 @@ DSH 的会话是按工作目录组织的，但真实工作往往跨目录：调�
 | 路子走错了想重来 | **从阶段 K 重做**：开一条进展分支，新会话承接该阶段之前的对话上下文，主线原样保留 |
 | 阶段记录写错了 | 手改优先（`manual` 不被自动总结覆盖），每次手改留修订快照，可回到某一版 |
 | 删了怕丢东西 | 软删除进**回收站**：记录可恢复，产物文件移到回收站，会话对话历史一行不动 |
-| 怕模型或手滑改坏数据 | 迁移/删除/撤销合并前自动备份 `journal.json`（必要时连同 `workspace.json`），可一键恢复 |
+| 怕模型或手滑改坏数据 | 迁移/删除/撤销合并/手动改时间/清来源前自动备份 `journal.json`（必要时连同 `workspace.json`），可一键恢复 |
 | 要交接、要存档 | 项目页一键「导出 MD」，含分支、阶段、问题与处理、下一步、产物 |
 
 **明确不做**：不改会话内容、不代发消息、不调用审批、不重置其它插件的状态；分支只分「对话起点 + 进展链」，不动工作目录里的任何代码文件。
@@ -98,7 +98,7 @@ dsh plugin --profile web add github:pawsey0319/dsh-project-journal
 装好后**重启一次**（Host 半是 Node 代码，热替换不生效）；只改 `client.js` 的版本刷新窗口即可。
 
 当前版本资产（可直接下载，agent 也可以从这里取）：
-<https://github.com/pawsey0319/dsh-project-journal/releases/download/v0.6.4/dsh-project-journal-0.6.4.tgz>
+<https://github.com/pawsey0319/dsh-project-journal/releases/download/v0.6.5/dsh-project-journal-0.6.5.tgz>
 
 ### 为什么没有 npm
 
@@ -164,7 +164,7 @@ curl -s "$B/x-journal/api/backfill?action=reset"   # 游标重置为 -1 并重�
 4. 问题记录可「修正」或删除，未解决数量累计到入口角标；
 5. 会话行右侧按钮把会话迁到目标项目（项目顶部也会在 `cwd` 与项目不符时给一键迁移提示）；
 6. 「设置」里配置自动归纳、回填历史、备份与恢复；「导出 MD」把项目进展带走；
-7. 时间缺失的阶段可以在右栏点「按会话补齐时间」：先预览候选来源，确认后才写入（写前自动备份）；
+7. 时间缺失或倒挂的阶段可以在右栏点「按会话补齐时间」：先预览候选来源，确认后才写入（写前自动备份）；补不出来的那条提示可以手填，手填同样先备份；
 8. 新建阶段时选「只记录 / 影响后续」：只记录留在时间线和导出里但不进模型归纳上下文；影响后续会作为「用户意图」进后续归纳与开分支上下文，并可点「同时告知当前会话」二次确认后把指令追加进当前会话。
 
 补充几个关键语义：
@@ -183,12 +183,12 @@ curl -s "$B/x-journal/api/backfill?action=reset"   # 游标重置为 -1 并重�
 - 归纳时只把「游标之后的新增会话文本 + 已有阶段摘要」发给**你自己配置的**模型 provider；模型输入**不含文件内容、不含图片**；
 - 插件无遥测：`/api/beacon` 只写本机内存里的环形诊断缓冲（最多保留 40 条；`/api/state` 返回末 12 条、诊断接口返回末 8 条），不落盘、不外发；
 - 迁移会话只改 DSH 的 workspace 归属（经 `storageDomain` 的 `workspaces` 表），不移动磁盘上的项目文件；
-- 删除阶段/问题先进回收站或保留修订历史，迁移/删除/撤销合并前自动备份：
+- 删除阶段/问题先进回收站或保留修订历史，迁移/删除/撤销合并/手填时间/清来源前自动备份：
 
 ```text
 ~/.dsh/project-journal/
 ├── journal.json                 # 唯一事实源：config / projects / sessions / backfill
-├── backups/                     # 滚动备份（每类 tag 各保留最近 8 份：manual / restore / migrate / phase / branch / workspace / corrupt…）
+├── backups/                     # 滚动备份（每类 tag 各保留最近 8 份：manual / restore / migrate / phase / branch / phase-time / repair-provenance / workspace / corrupt…）
 └── trash/<projectId>/<phaseId>/ # 软删除阶段的产物文件（恢复时原路移回）
 ```
 
@@ -338,7 +338,7 @@ dsh-project-journal/
 
 Project Journal keeps a durable, per-project chain of phases, next steps and problem records for every DSH session, and can migrate a session back to the project it really belongs to.
 
-- Package: `@pawsey0319/dsh-project-journal` (v0.6.4, MIT; distributed via GitHub Releases, not npm)
+- Package: `@pawsey0319/dsh-project-journal` (v0.6.5, MIT; distributed via GitHub Releases, not npm)
 - Install, two routes only — no npm anywhere:
   1. **One command** (needs the `dsh` CLI): `dsh plugin --profile web add github:pawsey0319/dsh-project-journal` (`--profile desktop` on the desktop app), then restart DSH.
   2. **One paragraph, no terminal**: paste this into any DSH session and let the agent do it — *"Install the DSH plugin dsh-project-journal: download the latest `dsh-project-journal-<version>.tgz` from https://github.com/pawsey0319/dsh-project-journal/releases, unpack it, call `plugin_manager` `install_bundle` with the unpacked directory as `target`, require `application: \"applied\"`, restart DSH, then confirm a \"进展\" button at the sidebar foot. Do not use npm/pnpm, do not edit app.asar, do not hand-edit the profile manifest."*

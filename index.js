@@ -3495,7 +3495,8 @@ async function resolvePhaseSource(project, phase) {
             // 用户没碰时间，就不是这次编辑该管的事。
             const touchesTime = rawStarted !== null || rawEnded !== null || autoEnded
             wroteTime = touchesTime
-            if (touchesTime) {              const startAt = normalizeTimestamp(nextStartedAt)
+            if (touchesTime) {
+              const startAt = normalizeTimestamp(nextStartedAt)
               const endAt = normalizeTimestamp(nextEndedAt)
               // allowInverted=1：维护口。历史数据本身就有倒挂，恢复/搬运那批数据时
               // 必然要写回倒挂值——没有这个口子，连「把数据恢复原样」都做不到。
@@ -3503,6 +3504,14 @@ async function resolvePhaseSource(project, phase) {
               const allowInverted = q.get('allowInverted') === '1'
               if (startAt !== null && endAt !== null && endAt < startAt && allowInverted !== true) {
                 return json({ error: 'inverted-time', detail: '结束时间不能早于开始时间（维护口可加 allowInverted=1 强制写入）', startedAt: nextStartedAt, endedAt: nextEndedAt }, 400)
+              }
+              // 0.6.5（评审 F6）：备份必须在校验之后、**任何赋值之前**。
+              // 上一版把备份放在赋值之后，于是备份失败返回的 500「时间和内容都没写」是假话：
+              // 内存里已经改完了，接下来随便一次空编辑就会把它落盘。评审用只读的备份目录
+              // 探针复现了这条——和 0.6.1 那个「拒绝了却污染内存」是同一个形状的错误。
+              // 这里 `backupJournal` 拷的是磁盘上尚未保存的 journal.json，正是改动前的状态。
+              if (backupJournal('phase-time') === null) {
+                return json({ error: 'backup-failed', detail: '写前备份失败，已取消这次修改（时间和内容都没写）' }, 500)
               }
             }
 
@@ -3557,16 +3566,8 @@ async function resolvePhaseSource(project, phase) {
             }
           }
           project.updatedAt = new Date().toISOString()
-          // 0.6.4（评审 F2）：时间表单上写着「写前自动备份」，但这里从来没备份过——
-          // 文案承诺了没做的事。手填时间会覆盖既有事实，出事要能回退。
-          // 注意 `backupJournal` 拷贝的是**磁盘上的** journal.json，此时 `saveJournal` 还没跑，
-          // 所以这份快照就是修改前的状态，位置放在这里是对的。
-          if (wroteTime) {
-            if (backupJournal('phase-time') === null) {
-              // 备份失败就不写：宁可这次编辑失败，也不留没有还原点的改动。
-              return json({ error: 'backup-failed', detail: '写前备份失败，已取消这次修改（时间和内容都没写）' }, 500)
-            }
-          }
+          // 备份已在赋值之前完成（见上，评审 F2/F6）：时间表单承诺的「写前备份」在这条分支
+          // 只剩一次 saveJournal，不再有「先改内存再检查备份」的窗口。
           saveJournal(state)
           return json({ ok: true })
         }
@@ -3611,6 +3612,13 @@ async function resolvePhaseSource(project, phase) {
             return json({ error: 'content-edited', detail: '这条阶段有真实的内容编辑记录，不能当成误标清掉。' }, 409)
           }
           const before = { manual: phase.manual ?? null, summaryMeta: phase.summaryMeta ?? null }
+          // 0.6.4（评审 F1）备份在写之前；0.6.5（评审 F6）又把它挪到**赋值之前**——
+          // 上一版虽说是「写前备份」，却已经先改了 manual/summaryMeta 才检查备份，
+          // 于是失败时 500 说「没有改动任何字段」，内存里其实已经清干净了。
+          // 现在这个顺序是：校验 → 备份 → 赋值 → 落盘。
+          if (backupJournal('repair-provenance') === null) {
+            return json({ error: 'backup-failed', detail: '写前备份失败，已取消这次修复（没有改动任何字段）' }, 500)
+          }
           phase.manual = false
           phase.summaryMeta = null
           // 时间来源也回退成「无显式来源」——按值推断走 stored/missing，
@@ -3621,11 +3629,6 @@ async function resolvePhaseSource(project, phase) {
             if (Object.keys(phase.timeMeta).length === 0) phase.timeMeta = null
           }
           project.updatedAt = new Date().toISOString()
-          // 0.6.4（评审 F1）：备份必须在写之前。之前先 `saveJournal` 再 `backupJournal('repair-provenance')`，
-          // 备份拷到的是**修复后**的状态，等于没有还原点；而且返回值被丢弃，备份失败还照样返回 200。
-          if (backupJournal('repair-provenance') === null) {
-            return json({ error: 'backup-failed', detail: '写前备份失败，已取消这次修复（没有改动任何字段）' }, 500)
-          }
           saveJournal(state)
           return json({ ok: true, before, after: { manual: false, summaryMeta: null, timeMeta: phase.timeMeta ?? null } })
         }
