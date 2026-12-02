@@ -3,6 +3,53 @@
 本插件的所有重要变更记录在此。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.6.1] - 2026-12-02
+
+0.6.0 终验与两轮评审留下的不阻塞项收口。四条「已知限制」里修掉三条，
+剩下的 G22-5b 属宿主层（URL 超长先撞 431），面板内已有本地预检，保持记录。
+
+### 修复
+
+- **R17g 手填时间：界面提示与真实能力对上**：倒挂阶段两个时间字段都有值，旧的
+  `/api/phase/backfill-time` 直接落进「已有完整时间」分支——最该修的阶段反而被告知不用修；
+  而会话里确实找不到可用事件时，`reason` 会提示「请手动改时间」，可 `/api/phase` 根本没有设置
+  时间的入口，这条提示兑现不了。现在「倒挂 + 无候选」走专门的三档说明（无关联会话 / 多会话 /
+  单会话也定位不了），并且详情页新增「手动改时间」表单（`startedAt`/`endedAt`）：
+  留空 = 明确清成未知（来源回落到 `missing`，不是沿用旧的「手填」标签）；来源标成新的
+  `manual`，与历史批量写入的 `stored` 区分开；客户端与服务端两层都拦倒挂（400 `inverted-time`）、
+  解析不了的时间报 400 `bad-time`，被拒绝的写入一个字节都不落盘。手填时间也进修订历史
+  （快照里补了 `startedAt`/`endedAt`，否则事后分不清那个时间是核对来的还是猜的）。
+  新增 `test/time-manual-r17g.test.mjs`（9 条）与 `test/time-form-client-r17g.test.mjs`（8 条）。
+
+- **R-22b 首字节超时不再重发同一问题**：0.6.0 里流式请求被首字节闸门判为 504 `ask-timeout` 后，
+  客户端把它当成「流式没跑起来」又发一次非流式请求，同一个问题会调用模型两次、按宿主口径计费两次，
+  提示也要约 8 秒才出现。现在只有两种「请求根本没建立」的情况才回退（`fetch` 抛错且未取消；
+  404/405 且返回体不是 JSON，说明是老版本没有这条路由），其余非 2xx 一律解析服务端错误体直接显示，
+  绝不重发。新增 `test/ask-fallback-r22b.test.mjs` 锁住行为。
+- **R17g 时间倒挂不再假装正常**：历史批量写入留下的 `endedAt < startedAt`（真实数据 13 条）现在
+  `phaseTimeMeta()` 返回 `inverted`、`branchStats` 给 `invertedStarts` 计数，时间线与详情页都显示
+  「时间倒挂」告警 chip；详情页据此允许「按会话补齐时间」覆盖坏值——而且回填的旧值**不再被当作
+  区间边界**把历史事件全部排除（否则坏数据永远修不好）。新增 `test/time-inverted-r17g.test.mjs`。
+- **R-1b 可能性写入的错误码能分辨了**：`/api/possibility/add` 不再把「重复」「缺 sessionId」
+  「内容非法」混成同一个 400 `duplicate-or-invalid`，现在分别是 `duplicate`、`missing-session`、
+  `invalid-possibility`，`addPossibilities()` 也把跳过原因分开计数（`skipped.duplicate/invalid/missingSession`）。
+- **R20-1 归档桶丢弃不再静默**：归档每阶段只留最近 20 条，0.6.0 直接 `slice(-20)`，丢了多少不留痕迹。
+  现在丢弃条数累计进 `phase.possibilityArchiveDropped` 并通过 `phaseBrief` 透出，可能性页签在真的
+  丢过时显示「早先有 N 条归档原文被丢弃（不可恢复）」。新增 `test/possibility-archive-r20.test.mjs`。
+
+### 文档
+
+- **MANUAL.md 补到 0.6.0 的功能面**：新增「时间（开始/结束）与三种来源标签、时间倒挂、同一批时间戳」概念节，
+  以及 6.8 时间修法、6.9 可能性、6.10 问一问、6.11 新建阶段两种模式，外加 6 条 FAQ 与 4 条已知限制；
+  手册适用版本从 0.5.1 更正到 0.6.x。
+- **CHANGELOG 口径修正（评审 O-1）**：删掉容易误读成「整版未验证」的措辞，明确「已由隔离实例与真实浏览器
+  自动化验收；仅以下交互未在真人手里点过」。
+- **验收口径随包发布（评审 O-3）**：`docs/ACCEPTANCE-0.6.md`（A–J 共 44 条可机械判定的验收条目）
+  与 `docs/EXEC-PLAN-0.6.md`（分批复现步骤）纳入 `files[]`，README 头部给出链接——验收标准不该只
+  存在于开发者的工作区里。
+- **发布包文件数闸门同步**：`scripts/check-docs.mjs` 的 `EXPECTED_PACK_FILES` 由 29 升到 36
+  （五个新测试 + 两份验收口径）。
+
 ## [0.6.0] - 2026-12-01
 
 八项需求（R17–R23）对应的实现，目标是「用时间把阶段串起来、让面板帮助判断要不要加问题 / 要不要改分支」。
@@ -29,13 +76,13 @@
 - 新增测试：`time`(11)、`time-backfill`(7)、`time-client`(8)、`links`(16)、`possibility`(17)、
   `branch-isolation`(9)、`ask`(9)、`ask-stream`(8)、`ask-nomodel`(2)、`impact`(12)、`fusion`(7)、
   `rework-r`(8)、`rework-r2`(15)；原有 `journal-store`(20)、`routes`(24) 一并保留。
-- 未在真实 DSH 里点验的部分：新标签打开链接、可能性迁回、问答流式的浏览器交互；需要用户在面板里手点一遍。
+- 验收范围：0.6.0 已由隔离实例 + 真实浏览器自动化跑过 A–I 共 41 条（含新标签打开链接、可能性迁回与撤销、问答流式分块），产物见 `docs/research/journal-0.6-verify-final.md`。**仅以下交互没有在真人手里点过**：面板内的鼠标手感（过渡动画、hover 观感）、超长文本下的横向滚动、以及不同系统主题下的配色观感；这些属于观感项，不影响数据正确性。
 
 ### 修复（第一 / 二轮返工，2026-12-01～12-02）
 
 第一轮验收的 R-1～R-5 与第二轮评审的 R-8～R-10（R-6 / R-7 维持原状，见「已知限制」）：
 
-- **R-1 候选不再静默截断、来源不再被改写**：`POST /api/possibility/add` 超过 500 字（按码点计）返回 400
+- **R-1 候选不再静默截断、来源不再被改写**：`/api/possibility/add`（GET + query）超过 500 字（按码点计）返回 400
   `text-too-long` 并给出实际字数，不再截断后照收；`source` 收紧为 `user` / `model` 白名单，其它值 400 `bad-source`。
 - **R-2 左栏计数跟随所选分支**：项目副标题原来恒取 `activeBranchId`，切分支页签后会出现「中栏 6 节点、左栏写 3 阶段」；
   改为按当前所选分支（`branchOf[projectId]`）取 `branchStats()`。
@@ -70,9 +117,10 @@
   「会计入 DSH 用量总计」；「同时告知当前会话」的确认框改为先用服务端返回的待发文本做预览，
   看到的与发出去的一致。
 
-### 已知限制（0.6.0 未修，建议 0.6.1）
+### 已知限制（0.6.0 当时未修；其中三条已在 0.6.1 修掉）
 
-以下四条在 0.6.0 保持不变，都不阻断使用，也已记录在评审报告里：
+以下四条在 0.6.0 保持不变，都不阻断使用，也已记录在评审报告里。**R-22b / R17g / R-1b 已在 0.6.1 修复**，
+本节保留原文作为当时的记录：
 
 - **R-22b 首字节超时后会退化重发一次**：流式请求被首字节闸门判为 504 `ask-timeout` 时，客户端把它当成「流式没跑起来」，
   会再发一次非流式请求。后果：同一个问题可能调用模型两次、按宿主口径计费两次，提示大约 8 秒才出现
@@ -80,7 +128,7 @@
 - **R17g 历史倒挂时间只如实显示、不加提示**：0.6.0 之前写入的 13 条阶段存在 `endedAt < startedAt`，
   界面会照实渲染「开始 … 结束 …」但不标异常。写路径已有防护（回填不会写出倒挂），排序键取 `startedAt` 因此顺序仍单调；
   数据不会被自动改写。建议 0.6.1 在 `phaseTimeMeta` 增 `inverted` 标记并在时间线 / 导出显示「时间倒挂（数据异常）」。
-- **R-1b `source=model` 缺 `sessionId` 时仍回 `duplicate-or-invalid`**：`POST /api/possibility/add?source=model`
+- **R-1b `source=model` 缺 `sessionId` 时仍回 `duplicate-or-invalid`**（0.6.1 已修为 `missing-session`）：`/api/possibility/add?source=model`
   不带 `sessionId` 时候选被拒，但错误码与「内容重复」共用，调用方无法区分是重复还是缺参。
   建议 0.6.1 前移到 `missing-session`。
 - **G22-5b 直连 curl 超长 `q` 会先撞宿主 431**：约 1830 个汉字（URL ≈16.6 KB）时宿主在插件之前返回 431 空 body，

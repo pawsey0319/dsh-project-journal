@@ -2784,6 +2784,10 @@ async function resolvePhaseSource(project, phase) {
           const phase = (project.phases ?? []).find((item) => item.id === (q.get('phaseId') ?? ''))
           if (phase === undefined) return json({ ok: false, error: 'phase-missing' }, 404)
           const current = phaseTimeMeta(phase)
+          // 0.6.1 R17g：历史数据里有一批「结束早于开始」的阶段（真实库里 13 条）。这种数据
+          // 两个字段都**有值但都不可信**，不能再用「缺才补」的规则跳过——否则界面只能永远
+          // 显示一条倒挂时间。这里把倒挂当成「两边都要重填」，并在下面放宽区间过滤。
+          const repairBoth = current.inverted === true
           const sessionIds = []
           for (const id of Array.isArray(phase.sessions) ? phase.sessions : []) if (typeof id === 'string' && id !== '') sessionIds.push(id)
           if (typeof phase.sourceSessionId === 'string' && phase.sourceSessionId !== '') sessionIds.unshift(phase.sourceSessionId)
@@ -2822,13 +2826,16 @@ async function resolvePhaseSource(project, phase) {
               for (const event of Array.isArray(snapshot?.events) ? snapshot.events : []) {
                 const time = normalizeTimestamp(event?.time)
                 if (time === null) continue
-                if (current.startedAt !== null && time < current.startedAt) {
-                  excluded += 1
-                  continue
-                }
-                if (current.endedAt !== null && time > current.endedAt) {
-                  excluded += 1
-                  continue
+                // R17g 修复模式：倒挂的旧值不能当作区间边界（否则整段历史事件都被排除，等于修不了）。
+                if (repairBoth !== true) {
+                  if (current.startedAt !== null && time < current.startedAt) {
+                    excluded += 1
+                    continue
+                  }
+                  if (current.endedAt !== null && time > current.endedAt) {
+                    excluded += 1
+                    continue
+                  }
                 }
                 if (inOtherSpan(time)) {
                   excluded += 1
@@ -2842,7 +2849,7 @@ async function resolvePhaseSource(project, phase) {
           const summarizedAt = soleSession === null ? null : normalizeTimestamp(state.sessions[soleSession]?.lastSummarizedAt)
           const multiPhase = attributable.length > 0
           const candidates = []
-          if (current.startedAt === null && !blocksStart && eventFirst !== null) {
+          if ((current.startedAt === null || repairBoth === true) && !blocksStart && eventFirst !== null) {
             candidates.push({
               field: 'startedAt',
               value: new Date(eventFirst).toISOString(),
@@ -2850,9 +2857,12 @@ async function resolvePhaseSource(project, phase) {
               evidence: multiPhase ? `会话 ${soleSession} 里不属于其它阶段的最早事件（参照 ${otherSpans.length} 个已知区间）` : `会话 ${soleSession} 最早事件时间`,
             })
           }
-          if (current.endedAt === null && !blocksEnd) {
+          if ((current.endedAt === null || repairBoth === true) && !blocksEnd) {
             const startCandidate = candidates.find((item) => item.field === 'startedAt')
-            const floor = current.startedAt ?? (startCandidate !== undefined ? normalizeTimestamp(startCandidate.value) : null)
+            // 修复模式：旧的 startedAt 已不可信，区间下界只能用这一轮新算出来的候选。
+            const floor = repairBoth === true
+              ? (startCandidate !== undefined ? normalizeTimestamp(startCandidate.value) : null)
+              : (current.startedAt ?? (startCandidate !== undefined ? normalizeTimestamp(startCandidate.value) : null))
             const hasLast = eventLast !== null
             if (hasLast && (floor === null || eventLast >= floor)) {
               // 已有开始时间时，结束时间绝不能早于它——宁可留缺失，也不写出一条倒流的时间。
@@ -2879,17 +2889,26 @@ async function resolvePhaseSource(project, phase) {
           // 0.6.0 返工 R-4：reason 必须跟 candidates 一致。上一版先算一遍「缺哪半边」，
           // 于是在有候选的 dry-run 里也会吐出「会话里没有可用时间」，和返回的 candidates 自相矛盾。
           const describeCandidate = (candidate) => `${candidate.field === 'startedAt' ? '开始时间' : '结束时间'}（${candidate.source === 'event' ? '会话事件' : '末次归纳'}）`
+          // 0.6.1 R17g：倒挂的阶段两个字段都有值，却正是最该修的那种。上一版直接落进
+          // 「已有完整时间」分支，用户点了「按会话补齐时间」却被告知不需要补——自相矛盾。
+          const inverted = current.inverted === true
           const reason = candidates.length > 0
             ? `可回填 ${candidates.length} 项：${candidates.map(describeCandidate).join('、')}`
-            : (current.startedAt !== null && current.endedAt !== null
-                ? '已有完整时间'
-                : (soleSession === null
-                    ? (sessionIds.length === 0 ? '阶段没有关联会话，无法回填' : '阶段关联了多个会话，无法一一对应，不回填')
-                    : (blocksStart || blocksEnd
-                        ? `会话 ${soleSession} 里还有 ${attributable.length} 个阶段没有完整时间，分不清最早/最晚的事件属于谁，不猜`
-                        : (excluded > 0
-                            ? `会话 ${soleSession} 里的事件都落在其它阶段的时间区间内（排除 ${excluded} 条），本阶段无法唯一确定，不猜`
-                            : '会话里没有可用时间'))))
+            : inverted
+              ? (soleSession === null
+                  ? (sessionIds.length === 0
+                      ? '时间倒挂（结束早于开始），但这个阶段没有关联会话，无法按会话补齐；请手动改时间'
+                      : '时间倒挂（结束早于开始），但阶段关联了多个会话，无法一一对应，不倒推；请先明确归属或手动改时间')
+                  : '时间倒挂（结束早于开始），但会话里没有能唯一定位本阶段的事件，不猜')
+              : (current.startedAt !== null && current.endedAt !== null
+                  ? '已有完整时间'
+                  : (soleSession === null
+                      ? (sessionIds.length === 0 ? '阶段没有关联会话，无法回填' : '阶段关联了多个会话，无法一一对应，不回填')
+                      : (blocksStart || blocksEnd
+                          ? `会话 ${soleSession} 里还有 ${attributable.length} 个阶段没有完整时间，分不清最早/最晚的事件属于谁，不猜`
+                          : (excluded > 0
+                              ? `会话 ${soleSession} 里的事件都落在其它阶段的时间区间内（排除 ${excluded} 条），本阶段无法唯一确定，不猜`
+                              : '会话里没有可用时间'))))
           if (q.get('confirm') !== '1') {
             return json({ ok: true, dry: true, projectId: project.id, phaseId: phase.id, timeMeta: current, soleSession, candidates, reason })
           }
@@ -2975,7 +2994,17 @@ async function resolvePhaseSource(project, phase) {
             sessionId: source === 'model' ? String(q.get('sessionId') ?? '') : '',
             branchId: phase.branchId ?? MAIN_BRANCH,
           })
-          if (result.added === 0) return json({ ok: false, error: 'duplicate-or-invalid' }, 400)
+          if (result.added === 0) {
+            // 0.6.1 R-1b：把「为什么没写进去」如实说出来，别一律报 duplicate-or-invalid。
+            const skipped = result.skipped ?? { duplicate: 0, invalid: 0, missingSession: 0 }
+            if (skipped.missingSession > 0) {
+              return json({ ok: false, error: 'missing-session', detail: 'model 来源的候选必须带 sessionId（它要记录出处）', source }, 400)
+            }
+            if (skipped.duplicate > 0) {
+              return json({ ok: false, error: 'duplicate', detail: '这个阶段里已经有一条同样的候选（内容完全相同）', source }, 400)
+            }
+            return json({ ok: false, error: 'invalid-possibility', detail: `候选内容不合法（不能为空，且最多 ${MAX_POSSIBILITY_TEXT} 字）`, source }, 400)
+          }
           saveJournal(state)
           return json({ ok: true, added: result.added, archived: result.archived, source })
         }
@@ -3402,6 +3431,10 @@ async function resolvePhaseSource(project, phase) {
               summary: phase.summary,
               status: phase.status,
               nextSteps: Array.isArray(phase.nextSteps) ? [...phase.nextSteps] : [],
+              // 0.6.1：时间也是「进展记录」的一部分。上一版的快照只记标题/摘要/状态/下一步，
+              // 于是手填时间不留任何修订痕迹，事后没人说得清那个时间是核对来的还是猜的。
+              startedAt: phase.startedAt ?? null,
+              endedAt: phase.endedAt ?? null,
             }
             const title = q.get('title')
             if (title !== null && title.trim() !== '') phase.title = uslice(title.trim(), 40)
@@ -3420,10 +3453,49 @@ async function resolvePhaseSource(project, phase) {
               phase.status = status
               if (status === 'done' && phase.endedAt === null) phase.endedAt = new Date().toISOString()
             }
+            // 0.6.1 R17g：倒挂的阶段没有可用的会话事件时，唯一的出路是让用户手填时间。
+            // 之前 reason 会提示「请手动改时间」，但这条路根本不存在——提示兑现不了。
+            // 现在接受 startedAt / endedAt（ISO 或毫秒），也接受空串表示「清空成时间未知」。
+            const rawStarted = q.get('startedAt')
+            const rawEnded = q.get('endedAt')
+            let timeTouched = false
+            if (rawStarted !== null) {
+              const value = rawStarted.trim() === '' ? null : normalizeTimestamp(rawStarted.trim())
+              if (rawStarted.trim() !== '' && value === null) {
+                return json({ error: 'bad-time', detail: 'startedAt 需要 ISO 时间或毫秒时间戳', field: 'startedAt' }, 400)
+              }
+              phase.startedAt = value === null ? null : new Date(value).toISOString()
+              phase.timeMeta = { ...(typeof phase.timeMeta === 'object' && phase.timeMeta !== null ? phase.timeMeta : {}), startedSource: 'manual' }
+              timeTouched = true
+            }
+            if (rawEnded !== null) {
+              const value = rawEnded.trim() === '' ? null : normalizeTimestamp(rawEnded.trim())
+              if (rawEnded.trim() !== '' && value === null) {
+                return json({ error: 'bad-time', detail: 'endedAt 需要 ISO 时间或毫秒时间戳', field: 'endedAt' }, 400)
+              }
+              phase.endedAt = value === null ? null : new Date(value).toISOString()
+              phase.timeMeta = { ...(typeof phase.timeMeta === 'object' && phase.timeMeta !== null ? phase.timeMeta : {}), endedSource: 'manual' }
+              timeTouched = true
+            }
+            if (timeTouched) {
+              // 手填的两个值之间也不许倒挂——这是写路径的最后一道门。
+              const startAt = normalizeTimestamp(phase.startedAt)
+              const endAt = normalizeTimestamp(phase.endedAt)
+              if (startAt !== null && endAt !== null && endAt < startAt) {
+                return json({ error: 'inverted-time', detail: '结束时间不能早于开始时间', startedAt: phase.startedAt, endedAt: phase.endedAt }, 400)
+              }
+            }
             phase.manual = true
             // 保留手改前的快照：只改「进展记录」，但改了什么要能追溯/回退，
             // 否则展示和真实上下文长期漂移就无从解释。
-            const after = { title: phase.title, summary: phase.summary, status: phase.status, nextSteps: Array.isArray(phase.nextSteps) ? [...phase.nextSteps] : [] }
+            const after = {
+              title: phase.title,
+              summary: phase.summary,
+              status: phase.status,
+              nextSteps: Array.isArray(phase.nextSteps) ? [...phase.nextSteps] : [],
+              startedAt: phase.startedAt ?? null,
+              endedAt: phase.endedAt ?? null,
+            }
             if (JSON.stringify(before) !== JSON.stringify(after)) {
               const editedAt = new Date().toISOString()
               phase.revisions = Array.isArray(phase.revisions) ? phase.revisions : []

@@ -579,6 +579,8 @@ test('D4 Esc 层顺序表本身不许乱序（面板关闭必须是最后一层�
     'phaseDraft',
     'stepDraft',
     'renameDraft',
+    // 0.6.1 R17g：手填时间是新的内联编辑态，Esc 必须先退它再关面板。
+    'timeDraft',
     'moveSessionId',
     'gapsOpen',
   ])

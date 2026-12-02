@@ -112,18 +112,30 @@ export function phaseTimeMeta(phase) {
   const endedAt = normalizeTimestamp(phase?.endedAt)
   const createdAt = normalizeTimestamp(phase?.createdAt)
   const meta = phase?.timeMeta !== null && typeof phase?.timeMeta === 'object' ? phase.timeMeta : null
-  const startedSource = meta !== null && meta.startedSource === 'event'
-    ? 'event'
-    : (startedAt !== null ? 'stored' : 'missing')
-  const endedSource = meta !== null && (meta.endedSource === 'event' || meta.endedSource === 'session-lastSummarized')
-    ? meta.endedSource
-    : (endedAt !== null ? 'stored' : 'missing')
+  // 0.6.1：'manual' 表示用户在面板里手填/手改过的时间。它必须和 'stored'（历史批量写入、
+  // 来源其实不明）分开，否则界面会把人工核对过的时间说成「已存」，等于抹掉了那次核对。
+  // 但「清空」也是一种手动作业：值没了就该报 missing，不能因为曾经手填过而继续说它有来源。
+  const startedSource = startedAt === null
+    ? 'missing'
+    : (meta !== null && meta.startedSource === 'event'
+      ? 'event'
+      : (meta !== null && meta.startedSource === 'manual' ? 'manual' : 'stored'))
+  const endedSource = endedAt === null
+    ? 'missing'
+    : (meta !== null && (meta.endedSource === 'event' || meta.endedSource === 'session-lastSummarized')
+      ? meta.endedSource
+      : (meta !== null && meta.endedSource === 'manual' ? 'manual' : 'stored'))
+  // 0.6.1 R17g：结束早于开始的数据是历史批量写入留下的（真实库里 13 条，全在 default-workspace）。
+  // 写路径已经挡了新数据（index.js 的 edit 分支），但**老数据不会自己变好**，所以要在这里
+  // 标出来让界面提示「时间倒挂」，而不是照原样渲染成「开始 11/13 … 结束 11/11」。
+  const inverted = startedAt !== null && endedAt !== null && endedAt < startedAt
   return {
     startedAt,
     endedAt,
     createdAt,
     startedSource,
     endedSource,
+    inverted,
     timelineAt: phaseTimelineTime(phase),
   }
 }
@@ -550,6 +562,10 @@ export function projectPossibilities(project, branchId) {
 /**
  * 归档：每阶段最多 20 条、每项目最多 200 条，超出的**只归档最旧的**，
  * 并把原文、来源、归档时间记进 `phase.possibilityArchive`，不悄悄丢内容。
+ *
+ * 0.6.1 R20-1：归档桶自己也有上限（20），超了就只能丢掉最早的几条。0.6.0 是直接
+ * `bucket.slice(-20)`，丢了多少不留痕迹——界面写「归档」但用户以为内容还在。
+ * 现在把丢掉的条数累计到 `phase.possibilityArchiveDropped`，界面据此如实提示。
  */
 export function prunePossibilities(project, now) {
   const at = now ?? new Date().toISOString()
@@ -557,6 +573,15 @@ export function prunePossibilities(project, now) {
   const archiveOf = (phase) => {
     if (!Array.isArray(phase.possibilityArchive)) phase.possibilityArchive = []
     return phase.possibilityArchive
+  }
+  // 归档桶超限时只保留最近 20 条，并把丢掉的条数累计下来（不是静默）。
+  const trimArchive = (phase) => {
+    const bucket = phase.possibilityArchive
+    if (!Array.isArray(bucket) || bucket.length <= MAX_POSSIBILITIES_PER_PHASE) return 0
+    const dropped = bucket.length - MAX_POSSIBILITIES_PER_PHASE
+    phase.possibilityArchive = bucket.slice(-MAX_POSSIBILITIES_PER_PHASE)
+    phase.possibilityArchiveDropped = (Number(phase.possibilityArchiveDropped ?? 0) || 0) + dropped
+    return dropped
   }
   // 1) 每阶段上限：保留 accepted + 最新的候选，归档最旧的 candidate。
   for (const phase of project?.phases ?? []) {
@@ -581,7 +606,7 @@ export function prunePossibilities(project, now) {
       bucket.push({ ...item, archivedAt: at, archivedReason: 'phase-limit' })
       archived.push(item)
     }
-    if (bucket.length > MAX_POSSIBILITIES_PER_PHASE) phase.possibilityArchive = bucket.slice(-MAX_POSSIBILITIES_PER_PHASE)
+    if (bucket.length > MAX_POSSIBILITIES_PER_PHASE) trimArchive(phase)
   }
   // 2) 项目上限：只归档 candidate，accepted 不动。
   const rows = projectPossibilities(project)
@@ -594,7 +619,7 @@ export function prunePossibilities(project, now) {
       row.phase.possibilities = phasePossibilities(row.phase).filter((item) => item.id !== row.item.id)
       const bucket = archiveOf(row.phase)
       bucket.push({ ...row.item, archivedAt: at, archivedReason: 'project-limit' })
-      if (bucket.length > MAX_POSSIBILITIES_PER_PHASE) row.phase.possibilityArchive = bucket.slice(-MAX_POSSIBILITIES_PER_PHASE)
+      if (bucket.length > MAX_POSSIBILITIES_PER_PHASE) trimArchive(row.phase)
       archived.push(row.item)
     }
   }
@@ -603,14 +628,30 @@ export function prunePossibilities(project, now) {
 
 /** 往一个阶段里加候选（来源校验 + 上限裁剪都在这里收口）。 */
 export function addPossibilities(state, project, phase, list, { source, sessionId, branchId } = {}) {
-  if (!Array.isArray(list) || list.length === 0) return { added: 0, archived: 0 }
+  // 0.6.1 R-1b：调用方要能分辨「为什么没写进去」。0.6.0 把「重复」和「校验不过」混成同一个
+  // 布尔（added === 0），于是手工入口对「缺 sessionId 的 model 候选」报成 duplicate-or-invalid，
+  // 用户会以为是自己填重复了，实际是调用方式不对。这里把跳过原因分开计数。
+  const skipped = { duplicate: 0, invalid: 0, missingSession: 0 }
+  if (!Array.isArray(list) || list.length === 0) return { added: 0, archived: 0, skipped }
   const now = new Date().toISOString()
   let added = 0
   for (const raw of list) {
     const item = normalizePossibility(raw, { source, sessionId, branchId: branchId ?? phase?.branchId, at: now })
-    if (item === null) continue
+    if (item === null) {
+      // normalizePossibility 返回 null 的两种成因：文本/长度/来源非法，或 model 来源没有会话出处。
+      const text = normalizePossibilityText(typeof raw === 'string' ? raw : (raw?.text ?? raw?.statement ?? ''))
+      const kind = source === 'user' ? 'user' : source === 'model' ? 'model' : null
+      const fromSession = typeof sessionId === 'string' && sessionId !== '' ? sessionId : ''
+      const missingSession = kind === 'model' && fromSession === '' && text !== '' && [...text].length <= MAX_POSSIBILITY_TEXT
+      if (missingSession) skipped.missingSession += 1
+      else skipped.invalid += 1
+      continue
+    }
     const existing = phasePossibilities(phase).find((row) => row.text === item.text && row.status === 'candidate')
-    if (existing !== undefined) continue
+    if (existing !== undefined) {
+      skipped.duplicate += 1
+      continue
+    }
     if (!Array.isArray(phase.possibilities)) phase.possibilities = []
     phase.possibilities.push(item)
     added += 1
@@ -619,7 +660,7 @@ export function addPossibilities(state, project, phase, list, { source, sessionI
   if (added > 0 && state !== null && typeof state === 'object') {
     project.updatedAt = now
   }
-  return { added, archived }
+  return { added, archived, skipped }
 }
 
 export function emptyProject(id, title, path, order) {
@@ -1044,10 +1085,17 @@ export function branchStats(project, branchId) {
     if (Array.isArray(phase.artifacts)) artifacts += phase.artifacts.length
   }
   const last = phases.slice(-1)[0] ?? null
+  // 0.6.1 R17g：本分支里「结束早于开始」的阶段数，界面据此给一条可点的提示。
+  let inverted = 0
+  for (const phase of phases) {
+    if (phaseTimeMeta(phase).inverted === true) inverted += 1
+  }
   return {
     branchId,
     // 同一批共用时间戳的阶段数（>1 时界面提示「同一批时间戳」，不假装有先后）。
     duplicateStarts: duplicateStartCount(phases),
+    // 时间倒挂（结束早于开始）的阶段数，历史数据遗留，只提示不修改。
+    invertedStarts: inverted,
     phaseCount: phases.length,
     currentPhaseId: last === null ? null : last.id,
     // open = 有原话（evidenced）口径，openAll = 含推测；与 evidenceReport 的字段名保持一致。
@@ -1160,6 +1208,8 @@ export function phaseBrief(phase, projectPath) {
     nextSteps: Array.isArray(phase.nextSteps) ? phase.nextSteps : [],
     possibilities: phasePossibilities(phase),
     possibilityArchiveCount: Array.isArray(phase.possibilityArchive) ? phase.possibilityArchive.length : 0,
+    // 0.6.1 R20-1：归档桶自己也有 20 条上限，超出被丢掉的条数记在这里，界面要如实提示。
+    possibilityArchiveDropped: Number(phase.possibilityArchiveDropped ?? 0) || 0,
     problems: (Array.isArray(phase.problems) ? phase.problems : []).map((problem) => ({
       ...problem,
       confidence: problemConfidence(problem),

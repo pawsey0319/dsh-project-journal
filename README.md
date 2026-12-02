@@ -5,8 +5,9 @@
 把 DeepSeek Harness（DSH）里散落在各个会话中的「项目进展」整理成一条可回看的阶段链：每个项目一份进展记录，包含阶段、下一步和问题档案，并支持把会话一键迁回它真正所属的项目。
 
 - npm 包名：`@pawsey0319/dsh-project-journal`
-- 当前版本：`0.6.0`（见 [CHANGELOG.md](CHANGELOG.md)）
+- 当前版本：`0.6.1`（见 [CHANGELOG.md](CHANGELOG.md)）
 - 新手上路：[使用手册 MANUAL.md](MANUAL.md)（安装、界面、分支、迁移、回收站、FAQ）
+- 0.6 验收口径：[docs/ACCEPTANCE-0.6.md](docs/ACCEPTANCE-0.6.md)（A–J 共 44 条可机械判定的验收条目）与 [docs/EXEC-PLAN-0.6.md](docs/EXEC-PLAN-0.6.md)（分批复现步骤）
 - 许可证：[MIT](LICENSE) © 2026 pawsey0319
 - 宿主：DSH（`manifestVersion: 1`，需要 Web 客户端与 `slots` 服务）
 
@@ -43,7 +44,7 @@ DSH 的会话是按工作目录组织的，但真实工作往往跨目录：调�
 | `sidebar.workspaces.session.row.action` | 会话行右侧的「移入其他项目」按钮 |
 | `shell.overlay` | 全屏的「项目进展」面板（搜索、阶段链、分支、回收站、设置） |
 
-面板内的动作点击统一经过 `act()` 入口（共 94 处，另有一个 `stopClickBubble` 只做事件拦截）：打一条 `ui:<动作>` 诊断信标，并把同步/异步异常收敛到面板顶部的错误条，不会冒泡到宿主或其它插件的全局点击处理。
+面板内的动作点击统一经过 `act()` 入口（共 97 处，另有一个 `stopClickBubble` 只做事件拦截）：打一条 `ui:<动作>` 诊断信标，并把同步/异步异常收敛到面板顶部的错误条，不会冒泡到宿主或其它插件的全局点击处理。
 
 ## 界面说明（暂无截图）
 
@@ -97,7 +98,7 @@ dsh plugin --profile web add github:pawsey0319/dsh-project-journal
 装好后**重启一次**（Host 半是 Node 代码，热替换不生效）；只改 `client.js` 的版本刷新窗口即可。
 
 当前版本资产（可直接下载，agent 也可以从这里取）：
-<https://github.com/pawsey0319/dsh-project-journal/releases/download/v0.6.0/dsh-project-journal-0.6.0.tgz>
+<https://github.com/pawsey0319/dsh-project-journal/releases/download/v0.6.1/dsh-project-journal-0.6.1.tgz>
 
 ### 为什么没有 npm
 
@@ -285,7 +286,7 @@ npm test          # node --test test/*.test.mjs
 
 测试覆盖 `journal-store.js` 的摘要归并、问题 quote 校验、阶段状态迁移、分支上下文与 journal 迁移等纯逻辑（无需 DSH 在跑），以及 `index.js` 前缀路由的回归用例（回收站清空、导出过滤软删阶段、一致性检查/修复同口径、永久删除解隐藏、未归属会话迁移、config 数值校验、损坏另存的启动重提示 / dismiss / 恢复不反弹）。路由用例用临时 `HOME` + 手写 journal 夹具，不读写真实 `~/.dsh/project-journal`。
 
-0.6.0 起新增：`test/time*.test.mjs`（时间归一/排序稳定/回填）、`test/links*.test.mjs`（URL 与路径切分、项目外与软链接拒绝）、`test/possibility*.test.mjs`（候选上限归档/迁回草稿/幂等/撤销）、`test/branch-isolation.test.mjs`（两条线互不改动、计数与编号各自独立）、`test/ask*.test.mjs`（问答不建会话/不发消息/不写库，流式首字节与总时长闸门）、`test/impact.test.mjs`（两种新建模式与「同时告知当前会话」）、`test/rework-r.test.mjs`（验收返工：候选超长拒绝、来源白名单、问答长度预检、左栏计数跟随分支、归档口径文案）。`client.js` 不是 ESM，需要用到的纯函数由测试用 `new Function` 从源码里抽出区段执行。
+0.6 系列起新增：`test/time*.test.mjs`（时间归一/排序稳定/回填）、`test/links*.test.mjs`（URL 与路径切分、项目外与软链接拒绝）、`test/possibility*.test.mjs`（候选上限归档/迁回草稿/幂等/撤销）、`test/branch-isolation.test.mjs`（两条线互不改动、计数与编号各自独立）、`test/ask*.test.mjs`（问答不建会话/不发消息/不写库，流式首字节与总时长闸门）、`test/impact.test.mjs`（两种新建模式与「同时告知当前会话」）、`test/rework-r.test.mjs`（验收返工：候选超长拒绝、来源白名单、问答长度预检、左栏计数跟随分支、归档口径文案）。0.6.1 再加三组：`test/ask-fallback-r22b.test.mjs`（首字节超时不再重发同一问题）、`test/time-inverted-r17g.test.mjs`（时间倒挂可见且可被补齐覆盖）、`test/possibility-archive-r20.test.mjs`（归档桶超限丢弃条数如实累计）。`client.js` 不是 ESM，需要用到的纯函数由测试用 `new Function` 从源码里抽出区段执行。
 
 装载回归需要真实 DSH：
 
@@ -336,7 +337,7 @@ dsh-project-journal/
 
 Project Journal keeps a durable, per-project chain of phases, next steps and problem records for every DSH session, and can migrate a session back to the project it really belongs to.
 
-- Package: `@pawsey0319/dsh-project-journal` (v0.6.0, MIT; distributed via GitHub Releases, not npm)
+- Package: `@pawsey0319/dsh-project-journal` (v0.6.1, MIT; distributed via GitHub Releases, not npm)
 - Install, two routes only — no npm anywhere:
   1. **One command** (needs the `dsh` CLI): `dsh plugin --profile web add github:pawsey0319/dsh-project-journal` (`--profile desktop` on the desktop app), then restart DSH.
   2. **One paragraph, no terminal**: paste this into any DSH session and let the agent do it — *"Install the DSH plugin dsh-project-journal: download the latest `dsh-project-journal-<version>.tgz` from https://github.com/pawsey0319/dsh-project-journal/releases, unpack it, call `plugin_manager` `install_bundle` with the unpacked directory as `target`, require `application: \"applied\"`, restart DSH, then confirm a \"进展\" button at the sidebar foot. Do not use npm/pnpm, do not edit app.asar, do not hand-edit the profile manifest."*

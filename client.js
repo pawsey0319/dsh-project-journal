@@ -108,6 +108,10 @@ window.__ModuleLoader__.load({
       'bad-source': '候选来源不合法（只能是 user 或 model）',
       'empty-text': '候选内容不能为空',
       'duplicate-or-invalid': '这条候选和已有的一样，或内容不合法',
+      // 0.6.1 R-1b：把「重复」「缺 sessionId」「内容非法」分成三个码，允许服务端 detail 直接透出。
+      duplicate: '这个阶段里已经有一条一模一样的候选了',
+      'missing-session': 'model 来源的候选必须带上会话出处（sessionId）',
+      'invalid-possibility': '候选内容不合法（不能为空，且最多 500 字）',
       // 0.6.0 第三轮返工：这三个错误的具体原因只有服务端知道（哪两条分支、改过什么、什么后缀），
       // 所以文案只是兜底，真正给用户看的是 describeError() 取到的 error.detail。
       'branch-mismatch': '这条阶段和当前会话不在同一条分支上',
@@ -117,7 +121,7 @@ window.__ModuleLoader__.load({
 
     // 0.6.0 第三轮返工 R-11/R-12/R-15：这些错误的「为什么」在 detail 里（含具体分支名、编辑内容、
     // 文件后缀），只显示错误码等于让用户猜。其余错误仍走 ERROR_TEXT 的固定中文，避免内部异常串外泄。
-    const DETAIL_CODES = new Set(['branch-mismatch', 'edited-since-accept', 'blocked-type', 'outside-project', 'not-found', 'session-unavailable', 'steer-failed', 'question-too-long', 'ask-timeout'])
+    const DETAIL_CODES = new Set(['branch-mismatch', 'edited-since-accept', 'blocked-type', 'outside-project', 'not-found', 'session-unavailable', 'steer-failed', 'question-too-long', 'ask-timeout', 'missing-session', 'invalid-possibility'])
     function describeError(error) {
       const code = typeof error?.code === 'string' ? error.code : ''
       const detail = typeof error?.detail === 'string' && error.detail.trim() !== '' ? error.detail : ''
@@ -158,6 +162,7 @@ window.__ModuleLoader__.load({
       ['phaseDraft', (value) => value !== null && value !== undefined, { phaseDraft: null }],
       ['stepDraft', (value) => value !== null && value !== undefined, { stepDraft: null }],
       ['renameDraft', (value) => value !== null && value !== undefined, { renameDraft: null }],
+      ['timeDraft', (value) => value !== null && value !== undefined, { timeDraft: null }],
       ['moveSessionId', (value) => value !== null && value !== undefined, { moveSessionId: null }],
       ['gapsOpen', (value) => value === true, { gapsOpen: false }],
     ]
@@ -242,6 +247,7 @@ window.__ModuleLoader__.load({
       query: '',
       stepDraft: null,
       renameDraft: null,
+      timeDraft: null,
       gufaUnderlay: false,
       list: new Set(),
       // v0.4.0：条件请求与按需面板数据
@@ -400,7 +406,7 @@ window.__ModuleLoader__.load({
     // 它不是交互动作，所以不打信标；真正的控件点击都走 act()。
     // 编辑中/确认中不自动刷新：否则 5 秒一次的 setState 会把正在输入的草稿顶掉。
     function pollingLocked() {
-      return [store.editingPhaseId, store.editingProblemId, store.phaseDraft, store.stepDraft, store.renameDraft, store.forkDraft, store.confirm, store.attachFor, store.moveSessionId].some((value) => value !== null && value !== undefined)
+      return [store.editingPhaseId, store.editingProblemId, store.phaseDraft, store.stepDraft, store.renameDraft, store.timeDraft, store.forkDraft, store.confirm, store.attachFor, store.moveSessionId].some((value) => value !== null && value !== undefined)
     }
 
     async function retrySummarize(sessionId) {
@@ -472,9 +478,23 @@ window.__ModuleLoader__.load({
     }
 
     // 0.6.0 返工 R-8a：面板走**真流式**——先请求 stream=1，用 ReadableStream reader 逐块
-    // 渲染（首块到达就显示，后续块按序拼接）。服务端如果不支持流式（旧宿主 / 非 200 / 不是
-    // text/plain），再退回一次性 JSON。
+    // 渲染（首块到达就显示，后续块按序拼接）。
+    //
+    // 0.6.1 修 R-22b：以前只要 `response.ok !== true`（比如首字节闸门给出的 504）就被当成
+    // 「流式没跑起来」，于是**再发一次**不带 stream 的请求——同一个问题被模型答两次、按宿主
+    // 口径计费两次，用户还要多等一倍。现在只在这两种「请求根本没成功建立」的情况下才退回：
+    //   ① fetch 本身抛错（网络层没发出去，不产生计费）；
+    //   ② 服务端回 404/405 且没有 JSON 错误体（老版本插件没有这条路由）。
+    // 其余非 2xx 一律把服务端的 error/detail 原样显示，绝不重发。
     async function runAsk(project, branchId) {
+      // 把服务端的结构化错误翻成人话；拿不到 JSON 就退回状态码。
+      function askFailure(payload, status) {
+        const detail = typeof payload?.detail === 'string' && payload.detail !== '' ? payload.detail : null
+        if (detail !== null) return detail
+        const code = typeof payload?.error === 'string' ? payload.error : ''
+        if (code !== '') return `${code}（HTTP ${status}）`
+        return `问答失败（HTTP ${status}）`
+      }
       const question = String(store.askQuestion ?? '').trim()
       if (question === '' || store.askBusy === true) return
       if (askQueryTooLong(question)) {
@@ -494,11 +514,12 @@ window.__ModuleLoader__.load({
       const base = await ensureBase()
       const query = `projectId=${encodeURIComponent(project.id)}&branchId=${encodeURIComponent(branchId)}&q=${encodeURIComponent(question)}`
       try {
-        let streamed = false
+        let networkFailed = false
+        let legacyRoute = false
         try {
           const response = await fetch(`${base}/api/ask?${query}&stream=1`, { signal: controller.signal, headers: { accept: 'text/plain' } })
-          if (response.ok === true && (response.headers.get('content-type') ?? '').includes('text/plain') && response.body !== null) {
-            streamed = true
+          const contentType = response.headers.get('content-type') ?? ''
+          if (response.ok === true && contentType.includes('text/plain') && response.body !== null) {
             const reader = response.body.getReader()
             const decoder = new TextDecoder()
             let answer = ''
@@ -521,11 +542,40 @@ window.__ModuleLoader__.load({
             setState({ askBusy: false, askAnswer: answer, askError: null })
             return
           }
+          // R-22b：非 2xx 先看有没有 JSON 错误体。有就直接显示，不再重发（重发等于让模型答两次）。
+          if (response.ok !== true) {
+            let payload = null
+            try {
+              payload = JSON.parse(await response.text())
+            } catch {}
+            if (payload !== null && payload?.ok === false) {
+              setState({ askBusy: false, askError: askFailure(payload, response.status) })
+              beacon(`ask-failed:${String(payload?.error ?? response.status)}`)
+              return
+            }
+            // 没有 JSON 错误体、又是 404/405：老版本插件根本没有这条路由，才值得退回一次。
+            if (response.status === 404 || response.status === 405) legacyRoute = true
+            else {
+              setState({ askBusy: false, askError: `问答失败（HTTP ${response.status}），本次问答未完成、未记录` })
+              beacon(`ask-failed:${response.status}`)
+              return
+            }
+          } else {
+            // 2xx 但不是 text/plain（例如被中间层改成了 JSON 200）：读出来当错误显示，不重发。
+            let payload = null
+            try {
+              payload = JSON.parse(await response.text())
+            } catch {}
+            setState({ askBusy: false, askError: askFailure(payload, response.status) })
+            beacon('ask-failed:unexpected-content-type')
+            return
+          }
         } catch (error) {
           if (controller.signal.aborted === true) throw error
-          // 流式没跑起来（网络层/宿主不支持）：落到下面的非流式回退。
+          // 只有「请求根本没发出去」才是网络层失败；这种情况没有产生模型调用，退回一次是安全的。
+          networkFailed = true
         }
-        if (streamed !== true) {
+        if (networkFailed === true || legacyRoute === true) {
           const response = await fetch(`${base}/api/ask?${query}`, { signal: controller.signal })
           const text = await response.text()
           let payload = null
@@ -533,7 +583,7 @@ window.__ModuleLoader__.load({
             payload = JSON.parse(text)
           } catch {}
           if (response.ok !== true || payload?.ok !== true) {
-            setState({ askBusy: false, askError: payload?.detail ?? payload?.error ?? `问答失败（HTTP ${response.status}）` })
+            setState({ askBusy: false, askError: askFailure(payload, response.status) })
             beacon('ask-error')
             return
           }
@@ -722,6 +772,11 @@ window.__ModuleLoader__.load({
 .pj-chip.session{cursor:pointer;max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .pj-chip.dead{opacity:.75;border-color:var(--pj-border,#3a3a3a);color:var(--pj-text-tertiary,#8b8b8b);margin-left:6px}
 .pj-chip.redo{color:var(--pj-warn);border-color:color-mix(in srgb,var(--pj-warn) 50%,transparent)}
+/* 0.6.1 R17g：时间倒挂（结束早于开始）是历史数据遗留，用告警色标出来，不冒充正常时间。 */
+.pj-chip.warn{color:var(--pj-warn);border-color:color-mix(in srgb,var(--pj-warn) 50%,transparent);background:color-mix(in srgb,var(--pj-warn) 12%,transparent)}
+.pj-timeform{display:flex;flex-direction:column;gap:6px;padding:8px 10px;border:1px solid var(--pj-border);border-radius:9px;background:var(--pj-surface-sunken);margin-bottom:9px}
+.pj-timeform-l{width:32px;flex:0 0 auto;color:var(--pj-text-tertiary);font-size:12px}
+.pj-timeform-hint{color:var(--pj-text-tertiary);font-size:11px;line-height:1.5}
 .pj-chip.abandoned{color:var(--pj-text-tertiary)}
 .pj-backups{display:flex;flex-direction:column;gap:4px;max-height:220px;overflow:auto;margin-top:4px}
 .pj-backup-row{display:flex;gap:8px;align-items:center;padding:6px 8px;border:1px solid var(--pj-border);border-radius:8px}
@@ -955,12 +1010,16 @@ window.__ModuleLoader__.load({
       inferred: '推断',
       missing: '缺失',
       'session-lastSummarized': '末次归纳',
+      // 0.6.1：用户手填的时间。它和「已存」（历史批量写入）必须能区分开，
+      // 否则界面会把人工核对过的时间说成来源不明。
+      manual: '手填',
     }
     function timeSourceText(source) {
       return TIME_SOURCE_TEXT[source] ?? '缺失'
     }
 
     // 一个阶段的时间结论：开始 / 结束，缺就写明缺什么，绝不静默留空。
+    // 0.6.1 R17g：`inverted` 表示结束早于开始（历史批量写入遗留），界面要明说，不能装作正常。
     function phaseTimeParts(phase) {
       const meta = phase?.timeMeta ?? null
       const startedAt = meta !== null && typeof meta === 'object' ? meta.startedAt : null
@@ -969,6 +1028,9 @@ window.__ModuleLoader__.load({
       const endText = timeText(endedAt)
       const startedSource = meta !== null && typeof meta === 'object' ? meta.startedSource : undefined
       const endedSource = meta !== null && typeof meta === 'object' ? meta.endedSource : undefined
+      const startValue = startedAt === null || startedAt === undefined ? null : new Date(startedAt).getTime()
+      const endValue = endedAt === null || endedAt === undefined ? null : new Date(endedAt).getTime()
+      const inverted = startValue !== null && endValue !== null && !Number.isNaN(startValue) && !Number.isNaN(endValue) && endValue < startValue
       return {
         startText: startText === '' ? '时间未知' : startText,
         startSource: timeSourceText(startedSource),
@@ -976,6 +1038,7 @@ window.__ModuleLoader__.load({
         endText: endText === '' ? '未结束' : endText,
         endSource: timeSourceText(endedSource),
         endMissing: endText === '',
+        inverted,
       }
     }
 
@@ -1493,6 +1556,102 @@ window.__ModuleLoader__.load({
         }),
         h('button', { className: 'pj-btn primary', type: 'button', disabled: busy, onClick: act('form-save', save) }, '加'),
         h('button', { className: 'pj-btn ghost', type: 'button', onClick: act('form-done', done) }, '取消'),
+      )
+    }
+
+    // 0.6.1 R17g：倒挂/时间不明的阶段，服务端的 reason 会让用户「手动改时间」。
+    // 那个提示必须是能兑现的，所以这里给出真正可用的入口：
+    //   · 两个输入框都收 `YYYY-MM-DD HH:mm` 或 `YYYY-MM-DD`（按本地时区解释），也接受 ISO 串；
+    //   · 留空 = 明确清成「时间未知」（不是"不改"），所以要有独立说明；
+    //   · 提交前先在客户端拦一次倒挂，服务端还会再拦一次（两层，谁都不能绕过）。
+    function toEpoch(text) {
+      const raw = String(text ?? '').trim()
+      if (raw === '') return { ok: true, value: null }
+      // `YYYY-MM-DD HH:mm` 在 Safari 里 Date.parse 会失败，统一换成 `T` 形式。
+      const normalized = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}(:\d{2})?$/.test(raw) ? raw.replace(' ', 'T') : raw
+      const parsed = Date.parse(normalized)
+      if (Number.isNaN(parsed)) return { ok: false, error: `看不懂这个时间：「${raw}」。请用 2026-12-02 20:30 或 2026-12-02T20:30:00 这种写法。` }
+      return { ok: true, value: new Date(parsed).toISOString() }
+    }
+
+    function toInputText(epoch) {
+      if (epoch === null || epoch === undefined) return ''
+      const date = new Date(Number(epoch))
+      if (Number.isNaN(date.getTime())) return ''
+      const pad = (value) => String(value).padStart(2, '0')
+      return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
+    }
+
+    function TimeForm({ project, phase, done }) {
+      const parts = phaseTimeParts(phase)
+      const [start, setStart] = useState(phase?.timeMeta?.startedAt === null || phase?.timeMeta?.startedAt === undefined ? '' : toInputText(phase.timeMeta.startedAt))
+      const [end, setEnd] = useState(phase?.timeMeta?.endedAt === null || phase?.timeMeta?.endedAt === undefined ? '' : toInputText(phase.timeMeta.endedAt))
+      const [busy, setBusy] = useState(false)
+      const save = async () => {
+        const startParsed = toEpoch(start)
+        if (startParsed.ok !== true) {
+          setState({ error: startParsed.error })
+          return
+        }
+        const endParsed = toEpoch(end)
+        if (endParsed.ok !== true) {
+          setState({ error: endParsed.error })
+          return
+        }
+        if (startParsed.value !== null && endParsed.value !== null && Date.parse(endParsed.value) < Date.parse(startParsed.value)) {
+          setState({ error: `结束时间（${toInputText(Date.parse(endParsed.value))}）早于开始时间（${toInputText(Date.parse(startParsed.value))}），没有保存。` })
+          return
+        }
+        setBusy(true)
+        try {
+          await api('/api/phase', {
+            projectId: project.id,
+            phaseId: phase.id,
+            startedAt: startParsed.value === null ? '' : startParsed.value,
+            endedAt: endParsed.value === null ? '' : endParsed.value,
+          })
+          done()
+          setState({ notice: '时间已更新（来源标为「手填」，写前自动备份）' })
+          await refresh()
+        } finally {
+          setBusy(false)
+        }
+      }
+      return h(
+        'div',
+        { className: 'pj-timeform' },
+        h('div', { className: 'pj-row' },
+          h('label', { className: 'pj-timeform-l' }, '开始'),
+          h('input', {
+            className: 'pj-input',
+            autoFocus: true,
+            placeholder: '2026-12-02 20:30（留空=时间未知）',
+            value: start,
+            onChange: (event) => setStart(event.target.value),
+            onKeyDown: (event) => {
+              if (event.key === 'Enter') save()
+              if (event.key === 'Escape') done()
+            },
+          }),
+        ),
+        h('div', { className: 'pj-row' },
+          h('label', { className: 'pj-timeform-l' }, '结束'),
+          h('input', {
+            className: 'pj-input',
+            placeholder: '留空=尚未结束',
+            value: end,
+            onChange: (event) => setEnd(event.target.value),
+            onKeyDown: (event) => {
+              if (event.key === 'Enter') save()
+              if (event.key === 'Escape') done()
+            },
+          }),
+        ),
+        h('div', { className: 'pj-timeform-hint' }, `当前：开始 ${parts.startText}（${parts.startSource}）· 结束 ${parts.endText}（${parts.endSource}）。留空表示明确清成未知，不是「不改」。`),
+        h('div', { className: 'pj-row' },
+          h('button', { className: 'pj-btn primary', type: 'button', disabled: busy, onClick: act('time-save', save) }, '保存时间'),
+          h('button', { className: 'pj-btn ghost', type: 'button', onClick: act('form-done', done) }, '取消'),
+        ),
       )
     }
 
@@ -2575,12 +2734,14 @@ window.__ModuleLoader__.load({
                           item.prefix ? h('span', { className: 'pj-chip' }, '主线') : null,
                         ),
                         // 0.6.0 R17：开始/结束两行都给结论，缺时间写明缺什么、来源是什么。
+                        // 0.6.1 R17g：结束早于开始时给一个显式标记，不假装时间是正常的。
                         h('div', { className: 'pj-tl-time' },
                           h('span', { className: `pj-tl-t ${time.startMissing ? 'miss' : ''}` }, `开始 ${time.startText}`),
                           h('span', { className: 'pj-tl-src' }, time.startSource),
                           h('span', { className: 'pj-tl-sep' }, '·'),
                           h('span', { className: `pj-tl-t ${time.endMissing ? 'miss' : ''}` }, `结束 ${time.endText}`),
                           h('span', { className: 'pj-tl-src' }, time.endSource),
+                          time.inverted ? h('span', { className: 'pj-chip warn', title: '记录里的结束时间早于开始时间（历史批量写入遗留），这一条的时间不可靠' }, '时间倒挂') : null,
                         ),
                         h('div', { className: 'pj-tl-sum' }, item.summary ? renderRichText(item.summary, { project: selected }) : '（还没有总结）'),
                         h('div', { className: 'pj-tl-badges' },
@@ -2707,13 +2868,16 @@ window.__ModuleLoader__.load({
       let body = null
       if (insTab === 'detail') {
         const detailTime = phaseTimeParts(phase)
-        const canBackfill = detailTime.startMissing || detailTime.endMissing
+        // 0.6.1 R17g：时间倒挂也当作「需要修」，让用户能直接用按会话补齐覆盖掉坏数据。
+        const canBackfill = detailTime.startMissing || detailTime.endMissing || detailTime.inverted === true
         body = h('div', null,
           h('div', { className: 'pj-kv' },
             h('span', null, `开始 ${detailTime.startText}`),
             h('span', { className: 'pj-tl-src' }, detailTime.startSource),
             h('span', null, `· 结束 ${detailTime.endText}`),
             h('span', { className: 'pj-tl-src' }, detailTime.endSource),
+            // 0.6.1 R17g：详情页也要明说倒挂，并且只提示、不改数据。
+            detailTime.inverted ? h('span', { className: 'pj-chip warn', title: '记录里的结束时间早于开始时间（历史批量写入遗留）。可用「按会话补齐时间」覆盖，或手动改正；在此之前这一条的时间不可靠' }, '时间倒挂') : null,
             h('span', null, `· ${branch.title}`),
             phase.revisionCount > 0 ? h('span', null, `· 手改 ${phase.revisionCount}`) : null,
             // 0.6.0 R23：手动阶段要能一眼看出它到底影响不影响后续。
@@ -2724,22 +2888,35 @@ window.__ModuleLoader__.load({
               : null,
           ),
           // 时间缺失不是终点：给出「按会话补齐」的入口（默认只预览，确认才写）。
-          canBackfill && readOnly !== true
-            ? h('div', { style: { marginBottom: 9 } },
-                h('button', {
-                  className: 'pj-btn',
-                  type: 'button',
-                  onClick: act('phase-backfill-preview', async () => {
-                    const preview = await api('/api/phase/backfill-time', { projectId: project.id, phaseId: phase.id })
-                    const lines = (preview.candidates ?? []).map((item) => `${item.field === 'startedAt' ? '开始' : '结束'} → ${new Date(item.value).toLocaleString('zh-CN')}（${timeSourceText(item.source)}）`)
-                    if (lines.length === 0) setState({ notice: `这一阶段补不了时间：${preview.reason ?? '没有可用来源'}` })
-                    else askConfirm(`将按会话记录补齐阶段「${phase.title}」的时间：\n${lines.join('\n')}\n\n写入前会自动备份 journal。是否继续？`, async () => {
-                      const done = await api('/api/phase/backfill-time', { projectId: project.id, phaseId: phase.id, confirm: 1 })
-                      setState({ notice: done.written > 0 ? `已补齐 ${done.written} 个时间字段（备份 ${done.backup}）` : `没有写入：${done.reason ?? '没有可用来源'}` })
-                      await refresh({ force: true })
-                    })
-                  }),
-                }, '按会话补齐时间'))
+          // 0.6.1 R17g：倒挂的阶段如果会话里也找不到可用事件，服务端会回「请手动改时间」，
+          // 所以这里同时给一个手填入口——提示必须能兑现。
+          readOnly !== true && (canBackfill || detailTime.inverted === true || store.timeDraft === phase.id)
+            ? (store.timeDraft === phase.id
+                ? h('div', { style: { marginBottom: 9 } }, h(TimeForm, { project, phase, done: () => setState({ timeDraft: null }) }))
+                : h('div', { style: { marginBottom: 9, display: 'flex', gap: 6, flexWrap: 'wrap' } },
+                    canBackfill
+                      ? h('button', {
+                          className: 'pj-btn',
+                          type: 'button',
+                          onClick: act('phase-backfill-preview', async () => {
+                            const preview = await api('/api/phase/backfill-time', { projectId: project.id, phaseId: phase.id })
+                            const lines = (preview.candidates ?? []).map((item) => `${item.field === 'startedAt' ? '开始' : '结束'} → ${new Date(item.value).toLocaleString('zh-CN')}（${timeSourceText(item.source)}）`)
+                            if (lines.length === 0) setState({ notice: `这一阶段补不了时间：${preview.reason ?? '没有可用来源'}` })
+                            else askConfirm(`将按会话记录补齐阶段「${phase.title}」的时间：\n${lines.join('\n')}\n\n写入前会自动备份 journal。是否继续？`, async () => {
+                              const done = await api('/api/phase/backfill-time', { projectId: project.id, phaseId: phase.id, confirm: 1 })
+                              setState({ notice: done.written > 0 ? `已补齐 ${done.written} 个时间字段（备份 ${done.backup}）` : `没有写入：${done.reason ?? '没有可用来源'}` })
+                              await refresh({ force: true })
+                            })
+                          }),
+                        }, '按会话补齐时间')
+                      : null,
+                    h('button', {
+                      className: 'pj-btn ghost',
+                      type: 'button',
+                      title: '手填开始/结束时间（来源标为「手填」）；留空表示明确清成未知',
+                      onClick: act('time-open', () => setState({ timeDraft: phase.id })),
+                    }, '手动改时间'),
+                  ))
             : null,
           h(SummaryMetaLine, { phase }),
           h('div', { className: 'pj-sec' },
@@ -2816,6 +2993,10 @@ ${preview}`, async () => {
           h('div', { className: 'pj-note' }, '「可能性」是模型归纳时认为可能漏记、但不确定要不要写进主线的内容。它不算问题、不计入未解决；确认有用再迁回。'),
           // 0.6.0 返工 R-5：归档是**有界**的，界面上不能让人以为「归档 = 原文永久都在」。
           h('div', { className: 'pj-note' }, '每个阶段最多留 20 条候选；超出时只把最旧的候选移进归档，且归档每阶段只保留最近 20 条（再早的会被丢弃，不是无损保存）。'),
+          // 0.6.1 R20-1：这个阶段真的丢过归档就如实说丢了多少，别再让「归档」看起来无损。
+          (Number(phase.possibilityArchiveDropped ?? 0) > 0)
+            ? h('div', { className: 'pj-note' }, `注意：这个阶段的归档已经满 20 条上限，早先有 ${Number(phase.possibilityArchiveDropped)} 条归档原文被丢弃（不可恢复）。`)
+            : null,
           candidates.length === 0 && accepted.length === 0 ? h('div', { className: 'pj-empty2' }, '这个阶段还没有候选') : null,
           candidates.map((item) => h('div', { className: 'pj-item', key: item.id },
             h('div', { className: 'pj-item-t' }, renderRichText(item.text, { project })),
@@ -3140,7 +3321,8 @@ ${preview}`, async () => {
       } catch (error) {
         note(`ui-workspace-error:${uslice(String(error), 60)}`)
       }
-      note('client-v28')
+      // 0.6.1：v29 = R17g 手填时间（TimeForm + timeDraft 编辑态 + manual 来源标签）。
+      note('client-v29')
       window.__pjDebug = { open: () => openPanel(), close: () => closePanel(), store, stats: () => store.stats }
       const mount = (slot, definition, component) => {
         try {

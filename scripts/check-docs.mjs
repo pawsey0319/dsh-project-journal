@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // 文档一致性闸门：README 的版本号、路由表、act() 计数必须和代码同步。
-// 发布包里没有 docs/（files[] 不含 docs），此时只校验 README 并正常退出。
+// 发布包里有 docs/*.md（验收口径），但没有仓库/docs（实现记录），所以 DEV.md 一节按存在与否跳过。
 import { execFileSync } from 'node:child_process'
 import { existsSync, readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url'
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)))
 // 发布包文件数：改 files[] 或加减 test/locale 文件时同步这里（闸门故意写死，防止悄悄漂移）。
-const EXPECTED_PACK_FILES = 29
+const EXPECTED_PACK_FILES = 36
 const read = (name) => readFileSync(join(root, name), 'utf8')
 const failures = []
 const fail = (message) => { failures.push(message); console.error(`FAIL ${message}`) }
@@ -67,7 +67,9 @@ for (const [name, text] of [['README.md', readme], ['docs/DEV.md', dev]]) {
 
 // 7) 发布产物：npm pack 产出带 scope 前缀的文件名，但 Release 资产统一用去 scope 名
 //    （上传前改名，`gh release upload` 用 basename 作资产名）。README 必须用去 scope 名，
-//    同时守住 files[] 的文件数（G4：0.6.0 起 19 个，新增 time*/r19*/r20*/r22*/branch-isolation 测试），
+//    同时守住 files[] 的文件数（G4：0.6.1 起 36 个 —— 0.6.0 的 29 个加 r17g 倒挂、r20-1 归档、
+//    r22b 回退、r17g 手填时间、r17g 客户端解析五个回归测试，以及 docs/ACCEPTANCE-0.6.md、
+//    docs/EXEC-PLAN-0.6.md 两份验收口径），
 //    避免文档与 tarball 再次漂移。
 const packName = `${pkg.name.replace(/^@/, '').replace(/\//g, '-')}-${pkg.version}.tgz`
 const assetName = packName.replace(/^pawsey0319-/, '')

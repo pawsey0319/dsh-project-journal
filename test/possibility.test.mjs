@@ -306,7 +306,8 @@ test('R-1 路由：source 只认 user / model，其它一律 400 bad-source', as
   assert.equal((await evil.json()).error, 'bad-source')
   const modelNoSession = await call(`/api/possibility/add?projectId=p1&phaseId=ph1&text=${encodeURIComponent('模型来源但没给会话')}&source=model`)
   assert.equal(modelNoSession.status, 400, '模型来源必须带 sourceSessionId，缺了整条不收')
-  assert.equal((await modelNoSession.json()).error, 'duplicate-or-invalid')
+  // 0.6.1 R-1b：这里是「缺 sessionId」，不是「重复」——错误码必须能分辨，否则用户会以为填重了。
+  assert.equal((await modelNoSession.json()).error, 'missing-session')
   const modelOk = await call(`/api/possibility/add?projectId=p1&phaseId=ph1&text=${encodeURIComponent('模型来源带会话')}&source=model&sessionId=s9`)
   const body = await modelOk.json()
   assert.equal(body.ok, true)
