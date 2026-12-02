@@ -3389,7 +3389,6 @@ async function resolvePhaseSource(project, phase) {
           if (phase === undefined) return json({ error: 'phase-missing' }, 404)
           // 这次请求是否写入了时间（手填或标 done 自动补）。写盘前要据此决定是否留还原点；
           // 声明在这里是因为提交入口在下面的 else 分支里，备份却在 saveJournal 之前统一做。
-          let wroteTime = false
           if (q.get('action') === 'restore') {
             if (phase.deletedAt !== undefined && phase.deletedAt !== null) {
               delete phase.deletedAt
@@ -3494,7 +3493,6 @@ async function resolvePhaseSource(project, phase) {
             // 那些阶段连改标题都会被拒——等于把最需要人工收拾的数据锁死。
             // 用户没碰时间，就不是这次编辑该管的事。
             const touchesTime = rawStarted !== null || rawEnded !== null || autoEnded
-            wroteTime = touchesTime
             if (touchesTime) {
               const startAt = normalizeTimestamp(nextStartedAt)
               const endAt = normalizeTimestamp(nextEndedAt)

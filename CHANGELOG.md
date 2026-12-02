@@ -3,6 +3,15 @@
 本插件的所有重要变更记录在此。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.6.6] - 2026-12-02
+
+评审 t28 的 F8（low，整洁项）：0.6.5 把备份前移之后，`wroteTime` 变量失去了唯一的读取点，
+只写不读。删掉它，行为不变。
+
+- 代码：删除 `index.js` 中 `let wroteTime = false` 与其赋值行（无逻辑改动）。
+- 测试：**219/219** 通过，与 0.6.5 逐条一致（说明这次确实是纯清理）。
+- `npm run check` 全绿（54 routes / act 97 / theme 232 / 36 files）。
+
 ## [0.6.5] - 2026-12-02
 
 0.6.4 把备份挪到了保存之前，但没挪到**赋值之前**：备份失败时接口返回 500「时间和内容都没写」，
