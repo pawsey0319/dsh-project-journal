@@ -5,7 +5,7 @@
 把 DeepSeek Harness（DSH）里散落在各个会话中的「项目进展」整理成一条可回看的阶段链：每个项目一份进展记录，包含阶段、下一步和问题档案，并支持把会话一键迁回它真正所属的项目。
 
 - npm 包名：`@pawsey0319/dsh-project-journal`
-- 当前版本：`0.5.3`（见 [CHANGELOG.md](CHANGELOG.md)）
+- 当前版本：`0.6.0`（见 [CHANGELOG.md](CHANGELOG.md)）
 - 新手上路：[使用手册 MANUAL.md](MANUAL.md)（安装、界面、分支、迁移、回收站、FAQ）
 - 许可证：[MIT](LICENSE) © 2026 pawsey0319
 - 宿主：DSH（`manifestVersion: 1`，需要 Web 客户端与 `slots` 服务）
@@ -43,7 +43,7 @@ DSH 的会话是按工作目录组织的，但真实工作往往跨目录：调�
 | `sidebar.workspaces.session.row.action` | 会话行右侧的「移入其他项目」按钮 |
 | `shell.overlay` | 全屏的「项目进展」面板（搜索、阶段链、分支、回收站、设置） |
 
-面板内的动作点击统一经过 `act()` 入口（共 79 处，另有一个 `stopClickBubble` 只做事件拦截）：打一条 `ui:<动作>` 诊断信标，并把同步/异步异常收敛到面板顶部的错误条，不会冒泡到宿主或其它插件的全局点击处理。
+面板内的动作点击统一经过 `act()` 入口（共 94 处，另有一个 `stopClickBubble` 只做事件拦截）：打一条 `ui:<动作>` 诊断信标，并把同步/异步异常收敛到面板顶部的错误条，不会冒泡到宿主或其它插件的全局点击处理。
 
 ## 界面说明（暂无截图）
 
@@ -51,9 +51,12 @@ DSH 的会话是按工作目录组织的，但真实工作往往跨目录：调�
 
 | 位置 | 说明 |
 | --- | --- |
-| 面板总览 | 左侧项目列表（含「未归属」桶）+ 右侧阶段时间线 + 顶部「接下来」汇总条 |
-| 阶段卡与问题档案 | 标题/摘要/状态/来源会话/产物 chip；问题区用「未解决」标记区分处理状态 |
-| 分支视图 | 分支页签「主线 / 从阶段 K 分叉」、`↺ 重做` 首节点、只读前缀灰显 |
+| 面板总览 | 左侧项目列表（含「未归属」桶）+ 中间阶段时间线 + 右侧检视器 + 顶部「接下来」汇总条 |
+| 阶段节点 | 序号、标题、状态 chip、**开始/结束两行时间**（含「会话事件 / 已存 / 缺失」来源标签）、未解决/下一步/产物/会话/可能性徽标；节点圆点按状态着色（进行中=强调色、已完成=成功色、有问题=危险色、有候选=紫色、从这里分叉=橙色，可叠加） |
+| 阶段卡与问题档案 | 标题/摘要/状态/来源会话/产物 chip；问题区用「未解决」标记区分处理状态；正文里的 `http(s)` 链接与本地文件路径会自动变成可点入口 |
+| 分支视图 | 分支页签「主线 / 从阶段 K 分叉」、`↺ 重做` 首节点、只读前缀灰显（左侧橙色窄色带 + 「主线」chip）；左栏未解决计数、阶段数都按**当前分支**统计 |
+| 可能性 | 右栏「可能性 N」页签：模型归纳时顺手记下的「可能漏记但也许有用」的候选，不自动进主线，确认有用再一键迁回 |
+| 问一问 | 右栏「问一问」页签：只在当前分支上下文里作答的一次性问答，不写 journal、不建会话、不向主会话发消息，关面板即清空。回答**流式**逐块显示（首块 3 秒内、总时长 30 秒上限）；调用走宿主 `llm/stream`，会**计入 DSH 用量总计**，插件无法绕过、也不是免费调用 |
 
 ## 安装
 
@@ -94,7 +97,7 @@ dsh plugin --profile web add github:pawsey0319/dsh-project-journal
 装好后**重启一次**（Host 半是 Node 代码，热替换不生效）；只改 `client.js` 的版本刷新窗口即可。
 
 当前版本资产（可直接下载，agent 也可以从这里取）：
-<https://github.com/pawsey0319/dsh-project-journal/releases/download/v0.5.3/dsh-project-journal-0.5.3.tgz>
+<https://github.com/pawsey0319/dsh-project-journal/releases/download/v0.6.0/dsh-project-journal-0.6.0.tgz>
 
 ### 为什么没有 npm
 
@@ -159,14 +162,19 @@ curl -s "$B/x-journal/api/backfill?action=reset"   # 游标重置为 -1 并重�
 3. 阶段卡片上可以「改阶段」「+ 下一步」「从此阶段开分支」「重扫产物」「删除阶段」；
 4. 问题记录可「修正」或删除，未解决数量累计到入口角标；
 5. 会话行右侧按钮把会话迁到目标项目（项目顶部也会在 `cwd` 与项目不符时给一键迁移提示）；
-6. 「设置」里配置自动归纳、回填历史、备份与恢复；「导出 MD」把项目进展带走。
+6. 「设置」里配置自动归纳、回填历史、备份与恢复；「导出 MD」把项目进展带走；
+7. 时间缺失的阶段可以在右栏点「按会话补齐时间」：先预览候选来源，确认后才写入（写前自动备份）；
+8. 新建阶段时选「只记录 / 影响后续」：只记录留在时间线和导出里但不进模型归纳上下文；影响后续会作为「用户意图」进后续归纳与开分支上下文，并可点「同时告知当前会话」二次确认后把指令追加进当前会话。
 
 补充几个关键语义：
 
 - **阶段**：一个阶段 = 一个目标变化或一个交付节点（不是一轮对话），含标题、摘要、状态（已完成/进行中/计划）、时间范围、来源会话、产物、问题、下一步；
 - **分支**：从阶段 K 开分支后，分叉点之前的阶段灰显只读，分支首节点标 `↺ 重做`；可标已合并/放弃/恢复/删除，已合并可「撤销合并」；
 - **删除阶段**：软删除进回收站（记录可恢复、产物移到 `trash/<projectId>/<phaseId>/`），永久清除需二次确认；
-- **修订**：手改阶段或回退都会记一条改前/改后快照（最多 20 条）；阶段卡片顶部标出这段进展「谁写的、什么时候写的」（模型 / 你 / 回退 / 旧数据推断），点「查看全部 N 条」按需拉完整修订，可「回到这一版」。
+- **修订**：手改阶段或回退都会记一条改前/改后快照（最多 20 条）；阶段卡片顶部标出这段进展「谁写的、什么时候写的」（模型 / 你 / 回退 / 旧数据推断），点「查看全部 N 条」按需拉完整修订，可「回到这一版」；
+- **时间口径**：磁盘上历史阶段的时间混着毫秒数字与 ISO 字符串，读的时候统一归一再排序，缺失就如实显示「时间未知 / 未结束」，绝不拿别的时间冒充；同一批共用同一个时间戳的阶段会标注「同一批时间戳」，不假装有先后；
+- **可能性**：来源只有模型归纳与手工补充两种（手工入口 `source` 只接受 `user`/`model`，其它一律 400，不会被悄悄改写）；每条最多 500 字，超了直接 400 `text-too-long`，**不做静默截断**；每阶段最多 20 条、每项目最多 200 条，超出的归档到 `possibilityArchive`——归档是**有界**的，每阶段只保留最近 20 条，不是无损保存；迁回默认只出草稿，选好目标二次确认后才写主线，写完可撤销；
+- **问答**：`/api/ask` 只读当前分支的阶段摘要拼上下文，答案不落库；`q` 超过 4000 字直接 414。
 
 ## 数据与隐私
 
@@ -227,11 +235,18 @@ curl -s "$B/x-journal/api/backfill?action=reset"   # 游标重置为 -1 并重�
 | `/api/branch/delete` | `projectId` `branchId` `force=1` | 只删未动过的分支，其会话改回 `main` |
 | `/api/branch/attach` | `projectId` `branchId` `sessionId` `move=1` | 把会话挂到分支 |
 | `/api/phase` | `projectId` `phaseId` `title` `summary` `nextSteps`（`\|` 分隔，≤6）`status` `action=delete\|restore` `hard=1` | 手改 / 软删除 / 恢复 / 永久删除阶段 |
-| `/api/phase/create` | `projectId` `title` `summary` `branchId` | 手工新建阶段 |
+| `/api/phase/create` | `projectId` `title` `summary` `branchId` `impact` | 手工新建阶段；`impact=record_only`（默认，只记录）或 `affect_future`（影响后续归纳），非法值 400 |
+| `/api/phase/backfill-time` | `projectId` `phaseId` `confirm=1` | 用「会话事件时间 / 末次归纳时间」回填阶段缺失的开始/结束时间。默认只预览（不写库）；`confirm=1` 才写入，写前自动备份，来源记进 `timeMeta` |
 | `/api/phase/rescan` | `projectId` `phaseId` | 重扫该阶段时间窗内的产物并补进 `artifacts` |
 | `/api/phase/restore-revision` | `projectId` `phaseId` `at` | 回到某一修订版（本身也记一条修订） |
 | `/api/problem` | `projectId` `phaseId` `statement` `resolution` `status=open\|solved` `problemId` `action=delete` | 补/改/删问题记录（写入即 `manual=true`） |
-| `/api/artifact/prune` | `projectId` `phaseId` | 把已不存在的文件从该阶段产物记录里移除（只删记录，不动磁盘） |
+| `/api/artifact/prune` | `projectId` `phaseId` `branchId` | 把已不存在的文件从该阶段产物记录里移除（只删记录，不动磁盘）；带 `branchId` 时只清那条分支（按分支隔离清理） |
+| `/api/possibility/list` | `projectId` `branchId` | 列出该分支下的「可能性」候选（只读，不改账） |
+| `/api/possibility/add` | `projectId` `phaseId` `text` `source` `sessionId` | 手工补一条候选。`source` 缺省 `user`，只接受 `user`/`model`（其它 400 `bad-source`）；`model` 必须带 `sessionId`；`text` 超过 500 字返回 400 `text-too-long`（不截断） |
+| `/api/possibility/accept` | `projectId` `phaseId` `possibilityId` `target` `confirm=1` | 把候选迁回主线。`target=draft` 只回草稿与预览；`summary`/`problem`/`nextStep` 需要 `confirm=1`，写前备份、幂等、留审计 |
+| `/api/possibility/undo` | `projectId` `phaseId` `possibilityId` | 撤销一次迁回：把阶段内容退回迁回前的样子，候选回到 candidate；写前备份 |
+| `/api/ask` | `projectId` `branchId` `q` `stream=1` | 面板内一次性问答：只读当前分支上下文，不写 journal、不建会话、不向主会话发消息；`stream=1` 逐块回流纯文本，否则回 JSON。首字节超过 3 秒或总时长超过 30 秒返回 504 `ask-timeout`（`stream=1` 未出首块时同样 504，已出首块则在流内写明中断）；`q` 超过 4000 字返回 414。响应里 `billed:true` —— 会计入 DSH 用量总计 |
+| `/api/possibility/dismiss` | `projectId` `phaseId` `possibilityId` | 把候选标成「已忽略」，不再出现在列表里 |
 | `/api/project/delete` | `projectId` `confirm=1` | 删除孤儿项目**记录**（阶段/问题/会话索引；不动项目目录，删前自动备份 journal）。拒绝：`confirm-required` / `bad-request` / `reserved-project` / `project-in-workspace` / `project-has-sessions` / `project-path-in-workspace` / `project-missing` |
 | `/api/journal/dismiss-error` | `confirm=1` | 会话内忽略 `journal.json` 损坏横幅（只丢内存标记，`.corrupt-*` 与日志保留） |
 | `/api/artifact/open` | `projectId` `name` `reveal=1` | 在项目目录内解析并打开产物，只允许项目路径内文件 |
@@ -240,7 +255,7 @@ curl -s "$B/x-journal/api/backfill?action=reset"   # 游标重置为 -1 并重�
 | `/api/backup/restore` | `file` | 从备份恢复 |
 | `/api/consistency/fix` | `projectId`（可选） | 修掉「会话指向不存在阶段 / 阶段列着不存在或跨项目会话」 |
 
-维护/调试接口（默认不用）：`/api/session-archive`、`/api/session-record`（`action=delete`，只删 journal 记录）、`/api/session-create`、`/api/session-prompt`、`/api/session-live`、`/api/session-cancel`、`/api/workspace-create`（需 `confirm=1`）、`/api/workspace-delete`。
+维护/调试接口（默认不用）：`/api/session-archive`、`/api/session-record`（`action=delete`，只删 journal 记录）、`/api/session-create`、`/api/session-prompt`、`/api/session-steer`（`confirm=1`，只给「影响后续」的手动阶段用）、`/api/session-live`、`/api/session-cancel`、`/api/workspace-create`（需 `confirm=1`）、`/api/workspace-delete`。
 
 ## 限制与已知问题
 
@@ -268,7 +283,11 @@ node --check index.js && node --check client.js && node --check journal-store.js
 npm test          # node --test test/*.test.mjs
 ```
 
-测试覆盖 `journal-store.js` 的摘要归并、问题 quote 校验、阶段状态迁移、分支上下文与 journal 迁移等纯逻辑（无需 DSH 在跑），以及 `index.js` 前缀路由的回归用例（回收站清空、导出过滤软删阶段、一致性检查/修复同口径、永久删除解隐藏、未归属会话迁移、config 数值校验、损坏另存的启动重提示 / dismiss / 恢复不反弹）。路由用例用临时 `HOME` + 手写 journal 夹具，不读写真实 `~/.dsh/project-journal`。装载回归需要真实 DSH：
+测试覆盖 `journal-store.js` 的摘要归并、问题 quote 校验、阶段状态迁移、分支上下文与 journal 迁移等纯逻辑（无需 DSH 在跑），以及 `index.js` 前缀路由的回归用例（回收站清空、导出过滤软删阶段、一致性检查/修复同口径、永久删除解隐藏、未归属会话迁移、config 数值校验、损坏另存的启动重提示 / dismiss / 恢复不反弹）。路由用例用临时 `HOME` + 手写 journal 夹具，不读写真实 `~/.dsh/project-journal`。
+
+0.6.0 起新增：`test/time*.test.mjs`（时间归一/排序稳定/回填）、`test/links*.test.mjs`（URL 与路径切分、项目外与软链接拒绝）、`test/possibility*.test.mjs`（候选上限归档/迁回草稿/幂等/撤销）、`test/branch-isolation.test.mjs`（两条线互不改动、计数与编号各自独立）、`test/ask*.test.mjs`（问答不建会话/不发消息/不写库，流式首字节与总时长闸门）、`test/impact.test.mjs`（两种新建模式与「同时告知当前会话」）、`test/rework-r.test.mjs`（验收返工：候选超长拒绝、来源白名单、问答长度预检、左栏计数跟随分支、归档口径文案）。`client.js` 不是 ESM，需要用到的纯函数由测试用 `new Function` 从源码里抽出区段执行。
+
+装载回归需要真实 DSH：
 
 ```bash
 B=http://127.0.0.1:<GUI 端口>
@@ -317,7 +336,7 @@ dsh-project-journal/
 
 Project Journal keeps a durable, per-project chain of phases, next steps and problem records for every DSH session, and can migrate a session back to the project it really belongs to.
 
-- Package: `@pawsey0319/dsh-project-journal` (v0.5.3, MIT; distributed via GitHub Releases, not npm)
+- Package: `@pawsey0319/dsh-project-journal` (v0.6.0, MIT; distributed via GitHub Releases, not npm)
 - Install, two routes only — no npm anywhere:
   1. **One command** (needs the `dsh` CLI): `dsh plugin --profile web add github:pawsey0319/dsh-project-journal` (`--profile desktop` on the desktop app), then restart DSH.
   2. **One paragraph, no terminal**: paste this into any DSH session and let the agent do it — *"Install the DSH plugin dsh-project-journal: download the latest `dsh-project-journal-<version>.tgz` from https://github.com/pawsey0319/dsh-project-journal/releases, unpack it, call `plugin_manager` `install_bundle` with the unpacked directory as `target`, require `application: \"applied\"`, restart DSH, then confirm a \"进展\" button at the sidebar foot. Do not use npm/pnpm, do not edit app.asar, do not hand-edit the profile manifest."*

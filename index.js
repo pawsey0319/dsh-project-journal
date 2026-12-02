@@ -12,7 +12,7 @@ import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { basename, dirname, join } from 'node:path'
 import { homedir } from 'node:os'
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import {
 
   BACKUP_DIR,
@@ -21,11 +21,14 @@ import {
   MAIN_BRANCH,
   MAX_BRANCHES,
   UNASSIGNED,
+  addPossibilities,
   applySummary,
   artifactEntries,
   branchContext,
   branchOf,
   branchPhases,
+  branchStats,
+  projectBranchStats,
   backupJournal,
   buildDigest,
   clearJournalLoadError,
@@ -39,12 +42,25 @@ import {
   newId,
   phaseBrief,
   phaseSummaryMeta,
+  phaseTimeMeta,
+  phaseTimelineTime,
   phaseContext,
+  phaseImpact,
+  phaseIntent,
+  phaseIntentLine,
+  normalizeImpact,
+  DEFAULT_PHASE_IMPACT,
   problemConfidence,
   purgeTrash,
   recordRestore,
   resequence,
   saveJournal,
+  normalizeTimestamp,
+  normalizePossibility,
+  possibilityTextLength,
+  MAX_POSSIBILITY_TEXT,
+  phasePossibilities,
+  prunePossibilities,
 } from './journal-store.js'
 
 /** 按「码点」截断，绝不在代理对中间砍断（emoji 安全）。
@@ -90,6 +106,75 @@ function findFileByName(root, name, limit = 1) {
   }
   walk(root, 0)
   return found
+}
+
+/**
+ * 0.6.0 R19：把 `name`（绝对路径 / 项目相对路径 / 只有文件名）解析成**项目根内**的真实路径。
+ *
+ * 规则（缺一不可，全在服务端判定，不信客户端）：
+ *   1) 名字里不许有空字节、不许是空串；
+ *   2) 绝对路径与 `..` 一律先按项目根解析成绝对路径，再做**字面前缀**判定（防 `/a/b` 撞 `/a/bc`）；
+ *   3) 命中后必须 `realpathSync` 再判一次——软链接可以把项目内的名字指到项目外；
+ *   4) 递归按文件名兜底那次也要走同一套判定（0.5.x 这里是裸命中，直接 open）。
+ * 返回 `{ok:true,path}` 或 `{ok:false,status,error,detail}`。
+ */
+function resolveArtifactTarget(projectPath, name) {
+  const raw = typeof name === 'string' ? name : ''
+  if (raw === '' || raw.trim() === '') return { ok: false, status: 404, error: 'name-missing', detail: '没有给文件名' }
+  if (raw.includes('\u0000')) return { ok: false, status: 400, error: 'name-invalid', detail: '文件名里不能有空字节' }
+  if (typeof projectPath !== 'string' || projectPath === '') return { ok: false, status: 404, error: 'project-missing', detail: '项目没有目录' }
+  const root = realpathOr(projectPath, projectPath)
+  const insideRoot = (candidate) => {
+    const real = realpathOr(candidate, null)
+    if (real === null) return null
+    if (real === root) return real
+    return real.startsWith(`${root}/`) ? real : null
+  }
+  const attempts = []
+  if (raw.startsWith('/')) attempts.push(raw)
+  else attempts.push(join(projectPath, raw))
+  for (const candidate of attempts) {
+    const real = insideRoot(candidate)
+    if (real !== null) return { ok: true, path: real }
+  }
+  // 只有裸文件名才递归找；带目录的名字必须能按上面那几条直接解析出来。
+  if (!raw.includes('/')) {
+    const [hit] = findFileByName(root, raw, 1)
+    if (hit !== undefined) {
+      const real = insideRoot(hit)
+      if (real !== null) return { ok: true, path: real }
+    }
+  }
+  // 路径存在但在项目外：这是越界，和「没找到」分开报，方便排查。
+  for (const candidate of attempts) {
+    if (existsSync(candidate)) return { ok: false, status: 403, error: 'outside-project', detail: '这个路径不在当前项目目录里' }
+  }
+  return { ok: false, status: 404, error: 'not-found', detail: `项目目录里没有找到「${raw}」` }
+}
+
+/**
+ * 0.6.0 第三轮返工 R-15：`open` 会把文件交给系统默认程序，`.app` 是启动应用、
+ * `.command`/`.sh` 是执行脚本、`.dmg`/`.pkg` 是安装包——这些都不该由一个「查看产物」的按钮代劳。
+ * 命中就拒绝，不是静默忽略：用户需要知道为什么打不开。
+ */
+const BLOCKED_OPEN_EXT = new Set(['.sh', '.command', '.app', '.pkg', '.mpkg', '.dmg', '.exe', '.bat', '.cmd', '.ps1', '.scr', '.jar', '.workflow', '.action', '.terminal', '.tool'])
+
+function blockedOpenType(path) {
+  const name = String(path ?? '').toLowerCase()
+  const dot = name.lastIndexOf('.')
+  if (dot < 0) return null
+  const ext = name.slice(dot)
+  // `.app` 可能是目录（macOS 应用包），`/x.app/Contents/...` 这种内部文件不拦——
+  // 只拦「打开的就是这个包/脚本本身」。
+  return BLOCKED_OPEN_EXT.has(ext) ? ext : null
+}
+
+function realpathOr(path, fallback) {
+  try {
+    return realpathSync(path)
+  } catch {
+    return fallback
+  }
 }
 
 function scanArtifacts(root, sinceMs, limit = 24) {
@@ -175,10 +260,26 @@ function summaryMetaLine(phase) {
   const meta = phaseSummaryMeta(phase)
   const who = SUMMARY_AUTHOR_TEXT[meta.by] ?? '未知'
   const model = meta.by === 'model' && typeof meta.model === 'string' && meta.model !== '' ? `（${meta.model}）` : ''
-  const when = typeof meta.at === 'string' && meta.at !== '' ? ` · ${meta.at}` : ''
+  // 0.6.0 R17：时间缺失时写明「时间未知」，不再留空；number 型历史时间也照样显示。
+  const when = typeof meta.at === 'string' && meta.at !== '' ? ` · ${meta.at}` : ' · 时间未知'
   const restored = typeof meta.restoredFrom === 'string' && meta.restoredFrom !== '' ? ` · 回到 ${meta.restoredFrom} 那一版` : ''
   const inferred = meta.inferred === true ? ' · 旧数据推断' : ''
   return `作者：${who}${model}${when}${restored}${inferred}`
+}
+
+const TIME_SOURCE_TEXT = { event: '会话事件', stored: '已存', inferred: '推断', missing: '缺失', 'session-lastSummarized': '末次归纳' }
+function timeSourceText(source) {
+  return TIME_SOURCE_TEXT[source] ?? '缺失'
+}
+
+// 导出用的时间行（0.6.0 R17）：开始/结束都要有结论，缺了就说缺什么。
+function phaseTimeLine(phase) {
+  const meta = phaseTimeMeta(phase)
+  const started = typeof meta.startedAt === 'number' ? `${new Date(meta.startedAt).toISOString()}（${timeSourceText(meta.startedSource)}）` : '时间未知'
+  const ended = typeof phase.endedAt !== 'undefined' && phase.endedAt !== null && phase.endedAt !== ''
+    ? `${new Date(meta.endedAt).toISOString()}（${timeSourceText(meta.endedSource)}）`
+    : '未结束'
+  return `时间：开始 ${started} · 结束 ${ended}`
 }
 
 function etagMatches(header, etag) {
@@ -550,6 +651,201 @@ export function apply(ctx) {
     return modelProbeRunning
   }
 
+  // ------------------------------------------------------------------- ask
+  // 0.6.0 R22：面板内 AI 问答。只读当前分支的上下文，回答不写 journal、不建会话、
+  // 不向主会话发消息（每次都是一次性问答，关掉面板就没了）。
+  // 0.6.0 返工 R-9：**不能**说「不进账本」——调用走 ctx.llm.stream，而 dsh-cost-meter
+  // 在 llm/stream 上全局挂账（不读 purpose），插件绕不过去，只能如实告知会计入用量总计。
+  const ASK_MAX_CHARS = 4000
+  // 0.6.0 返工 R-8b：这两个闸门现在同时约束「非流式」和「流式」两条路径。
+  // 允许环境变量缩短，仅为测试能在毫秒级注入「慢 provider」而不用真的等 3 秒。
+  const ASK_FIRST_BYTE_MS = Number(process.env.DSH_PROJECT_JOURNAL_ASK_FIRST_BYTE_MS) > 0 ? Number(process.env.DSH_PROJECT_JOURNAL_ASK_FIRST_BYTE_MS) : 3000
+  const ASK_TOTAL_MS = Number(process.env.DSH_PROJECT_JOURNAL_ASK_TOTAL_MS) > 0 ? Number(process.env.DSH_PROJECT_JOURNAL_ASK_TOTAL_MS) : 30000
+  // 文案里的秒数跟着常量走：闸门被缩短时不能还写「3 秒」。
+  const ASK_FIRST_BYTE_TEXT = `${Math.round(ASK_FIRST_BYTE_MS / 100) / 10} 秒`
+  const ASK_TOTAL_TEXT = `${Math.round(ASK_TOTAL_MS / 100) / 10} 秒`
+
+  function buildAskPrompt(project, branchId, question) {
+    const context = branchContext(project, branchId, state.config.maxPhaseContext)
+    const system = [
+      '你是这个项目进展面板里的问答助手，只根据给出的阶段上下文回答。',
+      '规则：',
+      '1. 只回答问题本身，不要编造上下文里没有的事实；不确定就说不确定。',
+      '2. 回答用中文，简短（不超过 200 字），不要 Markdown 标题、不要代码块。',
+      '3. 不主动提出修改仓库、不承诺「我已经写入/我已经发送」之类的动作。',
+      '4. 与项目无关的问题，直接说这个问题和当前项目无关。',
+    ].join('\n')
+    const user = [`项目：${project.title}`, '', '当前分支的阶段上下文：', context, '', `问题：${question}`, '', '请直接回答。'].join('\n')
+    return { system, user }
+  }
+
+  /**
+   * 0.6.0 返工 R-8b：流式路径也要有首字节闸门。
+   *
+   * 在返回 Response 之前先把「第一个文本块」拉出来：超过 ASK_FIRST_BYTE_MS 还没拿到，
+   * 就中止并以和非流式完全相同的 504 ask-timeout 返回——这样「挂 5 秒才吐字」
+   * 不会再被当成成功（旧实现里首字节只对非流式生效，流式是裸直通）。
+   *
+   * @returns {Promise<{ok: true, iterator: AsyncIterator, first: string} | {ok: false, error: string, detail: string}>}
+   */
+  async function pullFirstAskText(stream, controller) {
+    const startedAt = Date.now()
+    const iterator = stream[Symbol.asyncIterator]()
+    for (;;) {
+      const elapsed = Date.now() - startedAt
+      if (elapsed >= ASK_TOTAL_MS) {
+        controller.abort()
+        return { ok: false, error: 'ask-timeout', detail: `本次问答超过 ${ASK_TOTAL_TEXT}，未完成，未记录` }
+      }
+      if (elapsed >= ASK_FIRST_BYTE_MS) {
+        controller.abort()
+        return { ok: false, error: 'ask-timeout', detail: `首字节超过 ${ASK_FIRST_BYTE_TEXT}，本次问答未完成，未记录` }
+      }
+      const budget = Math.min(ASK_FIRST_BYTE_MS, ASK_TOTAL_MS) - elapsed
+      let timer = null
+      const timeout = new Promise((resolve) => {
+        timer = setTimeout(() => resolve({ timedOut: true }), Math.max(1, budget))
+      })
+      let step = null
+      try {
+        step = await Promise.race([iterator.next(), timeout])
+      } catch (error) {
+        controller.abort()
+        return { ok: false, error: 'ask-failed', detail: String(error?.message ?? error) }
+      } finally {
+        clearTimeout(timer)
+      }
+      if (step.timedOut === true) {
+        controller.abort()
+        return { ok: false, error: 'ask-timeout', detail: `首字节超过 ${ASK_FIRST_BYTE_TEXT}，本次问答未完成，未记录` }
+      }
+      if (step.done === true) return { ok: false, error: 'ask-empty', detail: '模型没有返回内容，本次问答未完成，未记录' }
+      const chunk = step.value
+      if (chunk?.type === 'text-delta' && typeof chunk.text === 'string' && chunk.text !== '') {
+        return { ok: true, iterator, first: chunk.text }
+      }
+      if (chunk?.type === 'finish') return { ok: false, error: 'ask-empty', detail: '模型没有返回内容，本次问答未完成，未记录' }
+      // 其它块（例如 step/start）不算首字节，继续等到超时为止。
+    }
+  }
+
+  function askChunkStream(iterator, firstText, controller, timer) {
+    const encoder = new TextEncoder()
+    const startedAt = Date.now()
+    return new Response(
+      new ReadableStream({
+        async start(sink) {
+          const send = (text) => {
+            try {
+              sink.enqueue(encoder.encode(text))
+            } catch {}
+          }
+          send(firstText)
+          try {
+            for (;;) {
+              if (Date.now() - startedAt > ASK_TOTAL_MS) {
+                controller.abort()
+                send(`\n\n[已停止：本次问答超过 ${ASK_TOTAL_TEXT}，未完成，未写入项目进展]`)
+                break
+              }
+              const step = await iterator.next()
+              if (step.done === true) break
+              const chunk = step.value
+              if (chunk?.type === 'text-delta' && typeof chunk.text === 'string' && chunk.text !== '') send(chunk.text)
+              else if (chunk?.type === 'finish') break
+            }
+            clearTimeout(timer)
+            sink.close()
+          } catch (error) {
+            clearTimeout(timer)
+            const aborted = controller.signal.aborted === true
+            try {
+              sink.enqueue(encoder.encode(`\n\n[未完成，未写入项目进展：${aborted ? '超时或已取消' : String(error?.message ?? error)}]`))
+            } catch {}
+            try {
+              sink.close()
+            } catch {}
+          }
+        },
+        cancel() {
+          controller.abort()
+        },
+      }),
+      // 0.6.0 第三轮返工 R-8c：必须带 `no-transform`。
+      // 宿主的 gzip 中间件是 compression({threshold:1024, level:1})，它唯一认的豁免就是
+      // Cache-Control 里的 no-transform；只写 `no-store` 时小于 1024B 的流式回答会被压到
+      // 「流结束」才一次性 flush，前端看到的就是「假装流式、其实 3 秒后整段蹦出来」。
+      // 队长用宿主同款 compression 实测：`no-store` → gzip + 1 块；`no-store, no-transform` → 不压缩 + 3 块。
+      { status: 200, headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store, no-transform', 'x-pj-ask': 'stream' } },
+    )
+  }
+
+  async function answerAsk({ project, branchId, question, streamed }) {
+    const model = await resolveModel()
+    if (model === null) {
+      return { ok: false, status: 503, error: 'model-unavailable', detail: modelError ?? '模型不可用' }
+    }
+    const { system, user } = buildAskPrompt(project, branchId, question)
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), ASK_TOTAL_MS)
+    let stream = null
+    try {
+      stream = ctx.llm.stream({
+        provider: model.provider,
+        model: model.model,
+        reasoningEffort: 'off',
+        temperature: 0.2,
+        maxTokens: 600,
+        system,
+        messages: [{ role: 'user', content: [{ type: 'text', text: user }] }],
+        signal: controller.signal,
+        purpose: 'project-journal-ask',
+      })
+    } catch (error) {
+      clearTimeout(timer)
+      return { ok: false, status: 503, error: 'model-unavailable', detail: String(error?.message ?? error) }
+    }
+    if (streamed) {
+      // R-8b：流式也要过首字节闸门；过不了就以和非流式相同的 504 返回，
+      // 不再「先回 200 再慢慢吐字」。
+      const pull = await pullFirstAskText(stream, controller)
+      if (pull.ok !== true) {
+        clearTimeout(timer)
+        return { ok: false, status: 504, error: pull.error, detail: pull.detail }
+      }
+      return { ok: true, response: askChunkStream(pull.iterator, pull.first, controller, timer) }
+    }
+    const startedAt = Date.now()
+    let text = ''
+    let firstAt = null
+    try {
+      for await (const chunk of stream) {
+        if (chunk?.type === 'text-delta' && typeof chunk.text === 'string' && chunk.text !== '') {
+          if (firstAt === null) firstAt = Date.now()
+          text += chunk.text
+        } else if (chunk?.type === 'finish') break
+        // 首字节 3 秒、总时长 30 秒（验收 G22-1/G22-2）；超了就停在这儿，不重试、不落盘。
+        if (firstAt === null && Date.now() - startedAt > ASK_FIRST_BYTE_MS) {
+          controller.abort()
+          return { ok: false, status: 504, error: 'ask-timeout', detail: `首字节超过 ${ASK_FIRST_BYTE_TEXT}，本次问答未完成，未记录` }
+        }
+        if (Date.now() - startedAt > ASK_TOTAL_MS) {
+          controller.abort()
+          return { ok: false, status: 504, error: 'ask-timeout', detail: `本次问答超过 ${ASK_TOTAL_TEXT}，未完成，未写入项目进展（但这次调用会计入 DSH 用量总计）` }
+        }
+      }
+    } catch (error) {
+      const aborted = controller.signal.aborted === true
+      return { ok: false, status: 504, error: aborted ? 'ask-timeout' : 'ask-failed', detail: aborted ? '本次问答超时，未完成，未写入项目进展（但这次调用会计入 DSH 用量总计）' : String(error?.message ?? error) }
+    } finally {
+      clearTimeout(timer)
+    }
+    if (firstAt === null) {
+      return { ok: false, status: 504, error: 'ask-empty', detail: '模型没有返回内容，本次问答未完成，未记录' }
+    }
+    return { ok: true, answer: text.trim(), model: model.label }
+  }
+
   function buildPrompt(project, digest) {
     const system = [
       '你是项目日志整理器，把一段会话记录整理成项目阶段链。只输出 JSON，不要解释。',
@@ -559,8 +855,11 @@ export function apply(ctx) {
       'nextSteps 写“接下来还需要做什么”（用户视角、可执行的具体动作，最多 3 条，各≤40字）；status=active 的阶段至少给 1 条，status=done 可留空。',
       'quote 必须逐字复制下面 U: 行里的一段连续原文，找不到就留空字符串，绝不改写。不要编造任何事实。',
       'problems 的每一项都必须带 quote（用户原话片段）：没有原话就不要输出这一项——推测内容不允许写进 problems。',
-      '输出格式：{"phases":[{"id":"已有阶段id或空","title":"阶段名≤20字","summary":"≤200字","status":"done|active","artifacts":["产物"],"nextSteps":["接下来做什么"],"problems":[{"statement":"问题","quote":"用户原话","resolution":"怎么处理","status":"solved|open"}]}]}',
+      '输出格式：{"phases":[{"id":"已有阶段id或空","title":"阶段名≤20字","summary":"≤200字","status":"done|active","artifacts":["产物"],"nextSteps":["接下来做什么"],"possibilities":["可能漏记但也许有用的信息"],"problems":[{"statement":"问题","quote":"用户原话","resolution":"怎么处理","status":"solved|open"}]}]}',
+      'possibilities（0.6.0 新增）只放「这轮里有、但没进阶段总结」的信息：用户提过的偏好/约束/备选方案/被放弃的思路/值得再看的结论，每条≤80字，最多 5 条。它不是问题，也不是下一步；只写你能在下面 U:/A: 行里找到依据的，不要编。',
       '没有阶段变化但可补充问题时，返回该阶段的 id 并只写 problems。',
+      '上下文里标了「（用户意图，影响后续）」的阶段是用户手动记下的意图：把它当约束，不要改写它的标题/总结/状态；需要时可以在该阶段的输出里附 fusion（{"summary":"你理解的意图","scope":["影响范围"],"pending":["待确认"]}）。',
+      '标了「只记录」的阶段不会出现在上下文里；即使出现也不要基于它归纳。',
       project.locked === true
         ? '这是「未归属会话」（不属于任何项目，可能是一次性咨询/试验/临时排障）：仍要按会话自身的目标归纳 1–3 个阶段，phases 不能为空；如果确实无法判断目标，就用会话主题命名一个阶段，summary 写清楚这次到底在做什么。'
         : '若本次只是零散问答、没有可归纳的阶段变化，phases 返回空数组。',
@@ -1006,20 +1305,41 @@ async function resolvePhaseSource(project, phase) {
     const artifacts = phase.artifacts.length === 0 ? '（无）' : phase.artifacts.join('、')
     const openText = open.length === 0 ? '（无）' : open.map((problem) => problem.statement).join('\n- ')
     const solvedText = solved.length === 0 ? '（无）' : solved.map((problem) => `${problem.statement}${problem.resolution ? ` → ${problem.resolution}` : ''}`).join('\n- ')
-    return [
+    // 0.6.0 返工 R-10：手动「影响后续」阶段的开分支种子要用融合后的意图（目标 + 影响范围），
+    // 而不是用户原文。没有 fusion 时回落原文并标注未融合，避免把一行随手记录当成既定目标。
+    const manualIntent = phase.manual === true && phaseImpact(phase) === 'affect_future'
+    const lines = [
       `项目：${project.title}${project.path ? `（${project.path}）` : ''}`,
       `我们要从「阶段 ${phase.seq} · ${phase.title}」重新开始一条分支，不要重做这之前的阶段。`,
       '',
-      `当时的目标：${phase.summary || '（未记录）'}`,
-      `阶段产物：${artifacts}`,
-      `阶段留下的下一步：${Array.isArray(phase.nextSteps) && phase.nextSteps.length > 0 ? phase.nextSteps.join(' / ') : '（无）'}`,
-      '仍未解决的问题：',
-      `- ${openText}`,
-      '已解决的问题：',
-      `- ${solvedText}`,
-      '',
-      '请先确认你理解的起点，再给出这条分支的第一步。',
-    ].join('\n')
+    ]
+    if (manualIntent) {
+      const intent = phaseIntent(phase)
+      // 「用户写的意图」永远是原文；融合摘要单独一行，两者不混。
+      const original = phaseIntent({ ...phase, fusion: null }).summary
+      lines.push(`用户写的意图：${original === '' ? '（未记录）' : original}`)
+      if (intent.fused) {
+        lines.push(`模型融合后的目标：${intent.summary}`)
+        lines.push(`影响范围：${intent.scope.length === 0 ? '（未列出）' : intent.scope.join(' / ')}`)
+        lines.push(`待确认：${intent.pending.length === 0 ? '（无）' : intent.pending.join(' / ')}`)
+      } else {
+        lines.push('融合状态：模型还没有归纳这条意图，下面是用户原文，请按字面理解，不要自行扩大范围。')
+      }
+    } else {
+      lines.push(`当时的目标：${phase.summary || '（未记录）'}`)
+    }
+    return lines
+      .concat([
+        `阶段产物：${artifacts}`,
+        `阶段留下的下一步：${Array.isArray(phase.nextSteps) && phase.nextSteps.length > 0 ? phase.nextSteps.join(' / ') : '（无）'}`,
+        '仍未解决的问题：',
+        `- ${openText}`,
+        '已解决的问题：',
+        `- ${solvedText}`,
+        '',
+        '请先确认你理解的起点，再给出这条分支的第一步。',
+      ])
+      .join('\n')
   }
 
   async function createBranch(sessionId, projectId, phaseId, rawTitle, withSession, rawPrompt, rawMode) {
@@ -1376,12 +1696,27 @@ async function resolvePhaseSource(project, phase) {
     return { ok: true, projectId, branchId, restored: moved.length, phaseIds: moved }
   }
 
-  function createPhase(projectId, rawTitle, rawSummary, branchId) {
+  function createPhase(projectId, rawTitle, rawSummary, branchId, rawImpact) {
     const project = state.projects[projectId]
     if (project === undefined) return { error: 'project-missing' }
-    const wanted = branchId ?? project.activeBranchId ?? MAIN_BRANCH
-    const branch = branchOf(project, wanted) ?? branchOf(project, MAIN_BRANCH)
-    if (branch === undefined) return { error: 'branch-missing', message: 'missing required query parameter: branchId' }
+    // 0.6.0 R23：两种模式。没传（旧客户端）按「只记录」处理；传了非法值直接 400，不静默降级。
+    let impact = DEFAULT_PHASE_IMPACT
+    if (rawImpact !== undefined && rawImpact !== null && rawImpact !== '') {
+      const normalized = normalizeImpact(String(rawImpact))
+      if (normalized === null) return { error: 'bad-impact', message: `impact 只能是 ${DEFAULT_PHASE_IMPACT} 或 affect_future` }
+      impact = normalized
+    }
+    // 0.6.0 第三轮返工 R-13：显式传了 branchId 就必须真的存在。
+    // 上一版用 `branchOf(wanted) ?? branchOf(MAIN_BRANCH)` 兜底，前端传了个拼错/已删除的分支 id
+    // 会**静默落到主线**——用户以为记在分支上，实际写进了主线，事后极难发现。只有「没传」才走默认。
+    const explicit = typeof branchId === 'string' && branchId !== ''
+    const wanted = explicit ? branchId : (project.activeBranchId ?? MAIN_BRANCH)
+    const branch = branchOf(project, wanted)
+    if (branch === undefined) {
+      return explicit
+        ? { error: 'branch-missing', status: 404, message: `分支 ${uslice(String(wanted), 40)} 不存在` }
+        : { error: 'branch-missing', status: 404, message: '项目没有可用分支（连主线都缺失）' }
+    }
     const existing = branchPhases(project, branch.id)
     const now = new Date().toISOString()
     const seq = existing.length + 1
@@ -1405,6 +1740,8 @@ async function resolvePhaseSource(project, phase) {
       sessions: [],
       artifacts: [],
       manual: true,
+      impact,
+      fusion: null,
       nextSteps: [],
       problems: [],
     }
@@ -1412,7 +1749,92 @@ async function resolvePhaseSource(project, phase) {
     resequence(project)
     project.updatedAt = now
     saveJournal(state)
-    return { ok: true, projectId, phaseId: phase.id, branchId: branch.id, seq }
+    return { ok: true, projectId, phaseId: phase.id, branchId: branch.id, seq, impact }
+  }
+
+  // 0.6.0 R23：「同时告知当前会话」。这是唯一会真正影响 agent 后续行为的动作，所以
+  // 1) 必须 confirm=1，缺省只回确认要求，不发送；2) 只往一个会话追加一条指令，不批量、不记忆；
+  // 3) 发送失败就把原因如实返回，绝不自动降级成"下次再说"或静默成功。
+  function steerTextFor(phase) {
+    // 0.6.0 返工 R-10：发给当前会话的指令要用融合后的意图（摘要 + 影响范围 + 待确认），
+    // 而不是用户随手写的原文；没有 fusion 时回落原文并明说「尚未融合」。
+    const intent = phaseIntent(phase)
+    const body = intent.summary === '' ? '（用户没写具体内容）' : intent.summary
+    if (intent.fused !== true) {
+      return `【项目进展】阶段「${phase.title}」：${body}（模型还没融合这条意图，按字面理解，不要自行扩大范围）。这是用户手动记录的意图，请据此调整后续做法。`
+    }
+    const scope = intent.scope.length === 0 ? '' : `；影响范围：${intent.scope.join(' / ')}`
+    const pending = intent.pending.length === 0 ? '' : `；待确认：${intent.pending.join(' / ')}`
+    return `【项目进展】阶段「${phase.title}」：${body}${scope}${pending}。这是用户手动记录的意图（模型已融合），请据此调整后续做法。`
+  }
+
+  // 0.6.0 第三轮返工 R-11：错误文案里要让人一眼看出是哪两条分支对不上，不能只说 id。
+  function branchTitleOf(project, branchId) {
+    const branch = branchOf(project, branchId)
+    const title = typeof branch?.title === 'string' && branch.title !== '' ? branch.title : branchId
+    return branchId === MAIN_BRANCH && title !== '主线' ? `${title}（主线）` : title
+  }
+
+  async function steerPhase(projectId, phaseId, rawSessionId, confirmed) {
+    const project = state.projects[projectId]
+    if (project === undefined) return { status: 404, body: { ok: false, error: 'project-missing' } }
+    const phase = project.phases.find((item) => item.id === phaseId && (item.deletedAt === undefined || item.deletedAt === null))
+    if (phase === undefined) return { status: 404, body: { ok: false, error: 'phase-missing' } }
+    if (phase.manual !== true || phaseImpact(phase) !== 'affect_future') {
+      return { status: 400, body: { ok: false, error: 'not-affect-future', detail: '只有「影响后续」的手动阶段才能告知当前会话' } }
+    }
+    const text = steerTextFor(phase)
+    if (confirmed !== true) return { status: 200, body: { ok: true, confirmRequired: true, text, sessionId: rawSessionId ?? '' } }
+    // 目标会话：显式传就用它，否则取这条阶段自己最近用过的会话，绝不猜别的项目的会话。
+    const hinted = String(rawSessionId ?? '').trim()
+    const sessionId = hinted !== '' ? hinted : (Array.isArray(phase.sessions) && phase.sessions.length > 0 ? String(phase.sessions[phase.sessions.length - 1]) : '')
+    if (sessionId === '') return { status: 400, body: { ok: false, error: 'session-missing', detail: '这个阶段还没有关联会话，先在会话里用一次再来告知' } }
+    // 0.6.0 第三轮返工 R-11：会话必须还属于这条阶段所在的分支。
+    // 上一版只看「阶段有没有关联过这个会话」，于是会话被挪到别的分支/主线之后，
+    // 这条阶段的意图照样会被推进别人的上下文里——跨分支串味，正好戳穿 R21 的隔离承诺。
+    // 缺 branchId 的会话记录按主线算（与 journal-store 的 branchOf 默认一致）。
+    const record = state.sessions[sessionId]
+    const sessionBranchId = typeof record?.branchId === 'string' && record.branchId !== '' ? record.branchId : MAIN_BRANCH
+    const phaseBranchId = typeof phase.branchId === 'string' && phase.branchId !== '' ? phase.branchId : MAIN_BRANCH
+    if (sessionBranchId !== phaseBranchId) {
+      note('告知会话被拒（分支不一致）', { projectId, phaseId, sessionId, sessionBranchId, phaseBranchId })
+      return {
+        status: 409,
+        body: {
+          ok: false,
+          error: 'branch-mismatch',
+          detail: `会话 ${sessionId} 现在属于「${branchTitleOf(project, sessionBranchId)}」，这条阶段属于「${branchTitleOf(project, phaseBranchId)}」；指令没有发送`,
+          sessionId,
+          sessionBranchId,
+          phaseBranchId,
+        },
+      }
+    }
+    const controller = ctx.get('sessionController')
+    if (controller === undefined || controller === null || typeof controller.prompt !== 'function') {
+      return { status: 503, body: { ok: false, error: 'session-unavailable', detail: '当前宿主没有可用的会话控制器，指令没有发送' } }
+    }
+    let alive = null
+    try {
+      const set = await refreshLiveIds(true)
+      alive = set === null ? null : set.has(sessionId)
+    } catch (error) {
+      alive = null
+    }
+    if (alive === false) return { status: 409, body: { ok: false, error: 'session-unavailable', detail: `会话 ${sessionId} 已经不在当前宿主里，指令没有发送` } }
+    try {
+      const signal = typeof AbortSignal?.timeout === 'function' ? AbortSignal.timeout(30000) : new AbortController().signal
+      await controller.prompt({ requestId: globalThis.crypto?.randomUUID?.() ?? newId('req'), sessionId, mode: 'queue', content: [{ type: 'text', text }] }, signal)
+    } catch (error) {
+      note('告知会话失败', { projectId, phaseId, sessionId, reason: String(error?.message ?? error) })
+      return { status: 502, body: { ok: false, error: 'steer-failed', detail: String(error?.message ?? error), sessionId } }
+    }
+    phase.steer = { at: new Date().toISOString(), sessionId, text }
+    project.updatedAt = phase.steer.at
+    saveJournal(state)
+    backupJournal('steer')
+    note('已告知当前会话', { projectId, phaseId, sessionId })
+    return { status: 200, body: { ok: true, sessionId, at: phase.steer.at } }
   }
 
   function listBackups() {
@@ -1768,11 +2190,27 @@ async function resolvePhaseSource(project, phase) {
         locked: project.locked === true,
         updatedAt: project.updatedAt,
         activeBranchId: project.activeBranchId ?? MAIN_BRANCH,
-        branches: (project.branches ?? []).map((branch) => ({
-          ...branch,
-          phaseCount: branchPhases(project, branch.id).length,
-          sessionCount: Object.values(state.sessions).filter((record) => record.projectId === project.id && record.branchId === branch.id && record.hidden !== true).length,
-        })),
+        // 0.6.0 R21：每条分支带上自己的计数（未解决/推断/下一步/候选），UI 角标与页脚都读这里，
+        // 不再由前端遍历全项目求和——那样另一条分支的问题会串进当前分支的角标。
+        branches: (project.branches ?? []).map((branch) => {
+          const stats = branchStats(project, branch.id)
+          return {
+            ...branch,
+            phaseCount: stats.phaseCount,
+            sessionCount: Object.values(state.sessions).filter((record) => record.projectId === project.id && record.branchId === branch.id && record.hidden !== true).length,
+            counts: {
+              open: stats.open,
+              openAll: stats.openAll,
+              openInferred: stats.openInferred,
+              nextSteps: stats.nextSteps,
+              candidates: stats.candidates,
+              artifacts: stats.artifacts,
+              currentPhaseId: stats.currentPhaseId,
+            },
+          }
+        }),
+        branchStats: projectBranchStats(project),
+        activeBranchStats: branchStats(project, project.activeBranchId ?? MAIN_BRANCH),
         sessions,
         suggestions: suggestionsFor(project),
         phases: project.phases
@@ -1847,6 +2285,7 @@ async function resolvePhaseSource(project, phase) {
     '/api/workspace-delete',
     '/api/session-create',
     '/api/session-prompt',
+    '/api/session-steer',
     '/api/session-cancel',
     '/api/session-archive',
     '/api/session-record',
@@ -1857,10 +2296,19 @@ async function resolvePhaseSource(project, phase) {
     '/api/branch/status',
     '/api/branch/delete',
     '/api/phase/create',
+    '/api/phase/backfill-time',
     '/api/phase/rescan',
     '/api/phase/restore-revision',
     '/api/phase',
     '/api/artifact/prune',
+    // 0.6.0 第三轮返工 R-15：`/api/artifact/open` 是唯一会让**操作系统**执行动作
+    // （execFile('open') 拉起默认程序）的读接口，必须和写接口一样过同源门；
+    // 上一版它不在这个列表里，于是任何跨站页面都能让本机打开一个文件。
+    '/api/artifact/open',
+    '/api/possibility/add',
+    '/api/possibility/accept',
+    '/api/possibility/undo',
+    '/api/possibility/dismiss',
     '/api/problem',
     '/api/backup',
     '/api/backup/restore',
@@ -2053,6 +2501,8 @@ async function resolvePhaseSource(project, phase) {
               lines.push(`### ${index}. ${phase.title}${phase.status === 'done' ? '' : phase.status === 'active' ? '（进行中）' : '（计划中）'}`)
               // 作者行紧随标题：与面板 PhaseCard 的作者行同一口径（t6 F8）。
               lines.push('', summaryMetaLine(phase))
+              // 0.6.0 R17：每个阶段都要有可读开始/结束时间，缺失也要写清楚缺什么。
+              lines.push(phaseTimeLine(phase))
               if (typeof phase.summary === 'string' && phase.summary !== '') lines.push('', phase.summary)
               const steps = Array.isArray(phase.nextSteps) ? phase.nextSteps : []
               if (steps.length > 0) lines.push('', '还要做：', ...steps.map((step) => `- ${step}`))
@@ -2226,6 +2676,10 @@ async function resolvePhaseSource(project, phase) {
             return json({ error: 'prompt-failed', detail: String(error?.message ?? error) }, 400)
           }
         }
+        if (pathname.endsWith('/api/session-steer')) {
+          const result = await steerPhase(q.get('projectId') ?? '', q.get('phaseId') ?? '', q.get('sessionId'), q.get('confirm') === '1')
+          return json(result.body, result.status)
+        }
         if (pathname.endsWith('/api/session-cancel')) {
           const sessionId = q.get('sessionId')
           const controller = ctx.get('sessionController')
@@ -2316,8 +2770,385 @@ async function resolvePhaseSource(project, phase) {
           return json(result, result.error === undefined ? 200 : 400)
         }
         if (pathname.endsWith('/api/phase/create')) {
-          const result = createPhase(q.get('projectId'), q.get('title'), q.get('summary'), q.get('branchId'))
-          return json(result, result.error === undefined ? 200 : 400)
+          const result = createPhase(q.get('projectId'), q.get('title'), q.get('summary'), q.get('branchId'), q.get('impact'))
+          // 0.6.0 第三轮返工 R-13：`branch-missing` / `project-missing` 是「找不到」，按 404 回；
+          // 参数本身不合法（bad-impact）仍是 400。状态码由 createPhase 自己给，路由不再一刀切。
+          const status = result.error === undefined ? 200 : (result.status ?? 400)
+          return json(result, status)
+        }
+        if (pathname.endsWith('/api/phase/backfill-time')) {
+          // 0.6.0 R17：历史阶段缺时间时，用「会话事件时间 / 末次归纳时间」补。
+          // 默认只预览（只读），confirm=1 才写入；写前先备份 journal。
+          const project = state.projects[q.get('projectId') ?? '']
+          if (project === undefined) return json({ ok: false, error: 'project-missing' }, 404)
+          const phase = (project.phases ?? []).find((item) => item.id === (q.get('phaseId') ?? ''))
+          if (phase === undefined) return json({ ok: false, error: 'phase-missing' }, 404)
+          const current = phaseTimeMeta(phase)
+          const sessionIds = []
+          for (const id of Array.isArray(phase.sessions) ? phase.sessions : []) if (typeof id === 'string' && id !== '') sessionIds.push(id)
+          if (typeof phase.sourceSessionId === 'string' && phase.sourceSessionId !== '') sessionIds.unshift(phase.sourceSessionId)
+          // 只有「一个阶段明确对应一个会话」才敢用会话时间，一对多宁可留缺失。
+          const soleSession = new Set(sessionIds).size === 1 ? sessionIds[0] : null
+          // 0.6.0 第三轮返工 R-14：同一个会话里可能有好几个阶段。上一版直接把**整个会话**的
+          // 最早/最晚事件时间盖到这一阶段上，于是后面的阶段会把更早阶段的时间抢走，
+          // 甚至写出「结束早于开始」。这里改成三条规则：
+          //   1) 只把「这个会话唯一属于它」的其它阶段当作竞争区间（多会话阶段的归属本来就不清，不拿来挡）；
+          //   2) 落在竞争区间里的事件一律不算本阶段的；本阶段已知边界时再按边界裁剪；
+          //   3) 竞争阶段的开始时间未知 → 无法断定最早的事件属于谁，就不填开始；结束同理。
+          //      两头都判断不了就不给候选，只说明原因——不猜。
+          const attributable = []
+          for (const item of Array.isArray(project.phases) ? project.phases : []) {
+            if (item === phase || item.id === phase.id) continue
+            if (item.deletedAt !== undefined && item.deletedAt !== null) continue
+            if (soleSession === null) continue
+            const owned = []
+            for (const id of Array.isArray(item.sessions) ? item.sessions : []) if (typeof id === 'string' && id !== '') owned.push(id)
+            if (typeof item.sourceSessionId === 'string' && item.sourceSessionId !== '') owned.unshift(item.sourceSessionId)
+            if (new Set(owned).size !== 1 || owned[0] !== soleSession) continue
+            const meta = phaseTimeMeta(item)
+            attributable.push({ id: item.id, start: meta.startedAt, end: meta.endedAt })
+          }
+          const otherSpans = attributable.filter((span) => span.start !== null || span.end !== null)
+          const inOtherSpan = (time) => otherSpans.some((span) => (span.start === null || time >= span.start) && (span.end === null || time <= span.end))
+          // 同一个会话里还有阶段「开始时间未知」→ 最早的事件可能是它的，不能拿来当本阶段的开始。
+          const blocksStart = attributable.some((span) => span.start === null)
+          const blocksEnd = attributable.some((span) => span.end === null)
+          let eventFirst = null
+          let eventLast = null
+          let excluded = 0
+          if (soleSession !== null) {
+            try {
+              const snapshot = await ctx.sessionQuery.readSession(soleSession)
+              for (const event of Array.isArray(snapshot?.events) ? snapshot.events : []) {
+                const time = normalizeTimestamp(event?.time)
+                if (time === null) continue
+                if (current.startedAt !== null && time < current.startedAt) {
+                  excluded += 1
+                  continue
+                }
+                if (current.endedAt !== null && time > current.endedAt) {
+                  excluded += 1
+                  continue
+                }
+                if (inOtherSpan(time)) {
+                  excluded += 1
+                  continue
+                }
+                if (eventFirst === null || time < eventFirst) eventFirst = time
+                if (eventLast === null || time > eventLast) eventLast = time
+              }
+            } catch {}
+          }
+          const summarizedAt = soleSession === null ? null : normalizeTimestamp(state.sessions[soleSession]?.lastSummarizedAt)
+          const multiPhase = attributable.length > 0
+          const candidates = []
+          if (current.startedAt === null && !blocksStart && eventFirst !== null) {
+            candidates.push({
+              field: 'startedAt',
+              value: new Date(eventFirst).toISOString(),
+              source: 'event',
+              evidence: multiPhase ? `会话 ${soleSession} 里不属于其它阶段的最早事件（参照 ${otherSpans.length} 个已知区间）` : `会话 ${soleSession} 最早事件时间`,
+            })
+          }
+          if (current.endedAt === null && !blocksEnd) {
+            const startCandidate = candidates.find((item) => item.field === 'startedAt')
+            const floor = current.startedAt ?? (startCandidate !== undefined ? normalizeTimestamp(startCandidate.value) : null)
+            const hasLast = eventLast !== null
+            if (hasLast && (floor === null || eventLast >= floor)) {
+              // 已有开始时间时，结束时间绝不能早于它——宁可留缺失，也不写出一条倒流的时间。
+              candidates.push({
+                field: 'endedAt',
+                value: new Date(eventLast).toISOString(),
+                source: 'event',
+                evidence: multiPhase ? `会话 ${soleSession} 里不属于其它阶段的最晚事件（参照 ${otherSpans.length} 个已知区间）` : `会话 ${soleSession} 最晚事件时间`,
+              })
+            } else if (!hasLast && summarizedAt !== null && (floor === null || summarizedAt >= floor)) {
+              candidates.push({ field: 'endedAt', value: new Date(summarizedAt).toISOString(), source: 'session-lastSummarized', evidence: `会话 ${soleSession} 末次归纳时间` })
+            }
+          }
+          // 冲突哨兵：万一两侧都给了却又倒流，就地撤销这两个候选（宁缺勿错）。
+          const startCandidate = candidates.find((item) => item.field === 'startedAt')
+          const endCandidate = candidates.find((item) => item.field === 'endedAt')
+          if (startCandidate !== undefined && endCandidate !== undefined) {
+            const startAt = normalizeTimestamp(startCandidate.value)
+            const endAt = normalizeTimestamp(endCandidate.value)
+            if (startAt !== null && endAt !== null && endAt < startAt) {
+              candidates.length = 0
+            }
+          }
+          // 0.6.0 返工 R-4：reason 必须跟 candidates 一致。上一版先算一遍「缺哪半边」，
+          // 于是在有候选的 dry-run 里也会吐出「会话里没有可用时间」，和返回的 candidates 自相矛盾。
+          const describeCandidate = (candidate) => `${candidate.field === 'startedAt' ? '开始时间' : '结束时间'}（${candidate.source === 'event' ? '会话事件' : '末次归纳'}）`
+          const reason = candidates.length > 0
+            ? `可回填 ${candidates.length} 项：${candidates.map(describeCandidate).join('、')}`
+            : (current.startedAt !== null && current.endedAt !== null
+                ? '已有完整时间'
+                : (soleSession === null
+                    ? (sessionIds.length === 0 ? '阶段没有关联会话，无法回填' : '阶段关联了多个会话，无法一一对应，不回填')
+                    : (blocksStart || blocksEnd
+                        ? `会话 ${soleSession} 里还有 ${attributable.length} 个阶段没有完整时间，分不清最早/最晚的事件属于谁，不猜`
+                        : (excluded > 0
+                            ? `会话 ${soleSession} 里的事件都落在其它阶段的时间区间内（排除 ${excluded} 条），本阶段无法唯一确定，不猜`
+                            : '会话里没有可用时间'))))
+          if (q.get('confirm') !== '1') {
+            return json({ ok: true, dry: true, projectId: project.id, phaseId: phase.id, timeMeta: current, soleSession, candidates, reason })
+          }
+          if (candidates.length === 0) {
+            return json({ ok: true, dry: false, written: 0, projectId: project.id, phaseId: phase.id, timeMeta: current, soleSession, candidates, reason })
+          }
+          let backup = null
+          try {
+            backup = backupJournal('backfill-time')
+          } catch (error) {
+            return json({ ok: false, error: 'backup-failed', detail: String(error?.message ?? error) }, 500)
+          }
+          if (typeof backup !== 'string' || backup === '') return json({ ok: false, error: 'backup-failed' }, 500)
+          const applied = []
+          for (const candidate of candidates) {
+            if (candidate.field === 'startedAt') phase.startedAt = candidate.value
+            else if (candidate.field === 'endedAt') phase.endedAt = candidate.value
+            applied.push(candidate)
+          }
+          const merged = phaseTimeMeta(phase)
+          phase.timeMeta = {
+            v: 1,
+            startedSource: applied.some((item) => item.field === 'startedAt') ? 'event' : merged.startedSource,
+            endedSource: applied.some((item) => item.field === 'endedAt')
+              ? (applied.find((item) => item.field === 'endedAt').source === 'event' ? 'event' : 'session-lastSummarized')
+              : merged.endedSource,
+            filledAt: new Date().toISOString(),
+          }
+          resequence(project)
+          project.updatedAt = new Date().toISOString()
+          saveJournal(state)
+          note('阶段时间已回填', { projectId: project.id, phaseId: phase.id, fields: applied.map((item) => item.field), backup: basename(backup) })
+          return json({
+            ok: true,
+            dry: false,
+            written: applied.length,
+            projectId: project.id,
+            phaseId: phase.id,
+            timeMeta: phaseTimeMeta(phase),
+            candidates: applied,
+            backup: basename(backup),
+          })
+        }
+        // ---- 0.6.0 R20：可能性（候选信息） ----
+        // 三个动作都走同一个 GET 前缀，靠 action 区分：
+        //   list（默认只读）/ draft（写一条草稿并返回 diff）/ accept（二次确认后真的迁回主线）。
+        // 写动作一律先 backupJournal，且 accept 是幂等的（重复点不会写两遍）。
+        if (pathname.endsWith('/api/possibility/list')) {
+          const project = state.projects[q.get('projectId')]
+          if (project === undefined) return json({ ok: false, error: 'project-missing' }, 404)
+          const branchId = q.get('branchId') ?? ''
+          const rows = []
+          for (const phase of branchPhases(project, branchId === '' ? (project.activeBranchId ?? MAIN_BRANCH) : branchId)) {
+            for (const item of phasePossibilities(phase)) {
+              rows.push({ ...item, phaseId: phase.id, phaseTitle: phase.title, phaseSeq: phase.seq })
+            }
+          }
+          rows.sort((a, b) => String(b.createdAt ?? '').localeCompare(String(a.createdAt ?? '')))
+          return json({ ok: true, projectId: project.id, branchId, possibilities: rows })
+        }
+        if (pathname.endsWith('/api/possibility/add')) {
+          // 0.6.0 返工 R-1：这里是唯一的手工入口，校验必须在写之前做完。
+          //   - 超 500 字一律 400（不再静默截断：用户以为存了全文、实际只留了半截）；
+          //   - source 只认 user / model 两个既定取值，其它一律 400（不再把 model/evil 悄悄改写成 user）。
+          // 模型来源的候选只由归纳（applySummary）写入，不走这条路由，所以缺省仍是 user。
+          const project = state.projects[q.get('projectId')]
+          if (project === undefined) return json({ ok: false, error: 'project-missing' }, 404)
+          const phase = (project.phases ?? []).find((item) => item.id === q.get('phaseId'))
+          if (phase === undefined) return json({ ok: false, error: 'phase-missing' }, 404)
+          const text = String(q.get('text') ?? '').trim()
+          if (text === '') return json({ ok: false, error: 'empty-text' }, 400)
+          const rawSource = q.get('source')
+          const source = rawSource === null || rawSource === '' ? 'user' : rawSource
+          if (source !== 'user' && source !== 'model') {
+            return json({ ok: false, error: 'bad-source', detail: 'source 只能是 user 或 model', source: uslice(source, 40) }, 400)
+          }
+          const length = possibilityTextLength(text)
+          if (length > MAX_POSSIBILITY_TEXT) {
+            return json({ ok: false, error: 'text-too-long', detail: `每条候选最多 ${MAX_POSSIBILITY_TEXT} 字，这条有 ${length} 字`, max: MAX_POSSIBILITY_TEXT, length }, 400)
+          }
+          const result = addPossibilities(state, project, phase, [{ text }], {
+            source,
+            sessionId: source === 'model' ? String(q.get('sessionId') ?? '') : '',
+            branchId: phase.branchId ?? MAIN_BRANCH,
+          })
+          if (result.added === 0) return json({ ok: false, error: 'duplicate-or-invalid' }, 400)
+          saveJournal(state)
+          return json({ ok: true, added: result.added, archived: result.archived, source })
+        }
+        if (pathname.endsWith('/api/possibility/accept')) {
+          const project = state.projects[q.get('projectId')]
+          if (project === undefined) return json({ ok: false, error: 'project-missing' }, 404)
+          const phase = (project.phases ?? []).find((item) => item.id === q.get('phaseId'))
+          if (phase === undefined) return json({ ok: false, error: 'phase-missing' }, 404)
+          const list = phasePossibilities(phase)
+          const item = list.find((row) => row.id === q.get('possibilityId'))
+          if (item === undefined) return json({ ok: false, error: 'possibility-missing' }, 404)
+          const target = q.get('target') ?? 'draft'
+          if (target !== 'summary' && target !== 'problem' && target !== 'nextStep' && target !== 'draft') {
+            return json({ ok: false, error: 'bad-target', detail: 'target 只能是 summary / problem / nextStep / draft' }, 400)
+          }
+          // 幂等：已经是 accepted 的直接回放上次的审计结论，不重复写内容。
+          if (item.status === 'accepted') {
+            return json({ ok: true, noop: true, possibility: item, audit: item.accept ?? null })
+          }
+          if (target === 'draft') {
+            return json({
+              ok: true,
+              dry: true,
+              target,
+              text: item.text,
+              preview: {
+                summary: item.text,
+                problem: { statement: item.text, quote: '', resolution: '', status: 'open' },
+                nextStep: item.text,
+              },
+            })
+          }
+          if (q.get('confirm') !== '1') {
+            return json({ ok: false, error: 'confirm-required', detail: '迁回主线会改阶段内容，需要 confirm=1 二次确认' }, 400)
+          }
+          const backup = backupJournal('possibility')
+          if (backup === null) return json({ ok: false, error: 'backup-failed' }, 500)
+          const now = new Date().toISOString()
+          const before = {
+            title: phase.title,
+            summary: phase.summary,
+            status: phase.status,
+            nextSteps: Array.isArray(phase.nextSteps) ? [...phase.nextSteps] : [],
+            problems: Array.isArray(phase.problems) ? phase.problems.map((row) => row.id) : [],
+          }
+          if (target === 'summary') {
+            phase.summary = uslice(item.text, 900)
+          } else if (target === 'problem') {
+            phase.problems = Array.isArray(phase.problems) ? phase.problems : []
+            phase.problems.push({
+              id: newId('pb'),
+              statement: uslice(item.text, 600),
+              quote: '',
+              confidence: 'inferred',
+              resolution: '',
+              status: 'open',
+              at: now,
+              sessionId: item.sourceSessionId ?? '',
+              manual: true,
+              fromPossibility: item.id,
+            })
+          } else {
+            phase.nextSteps = Array.isArray(phase.nextSteps) ? phase.nextSteps : []
+            if (!phase.nextSteps.includes(item.text)) phase.nextSteps.push(uslice(item.text, 120))
+            phase.nextSteps = phase.nextSteps.slice(0, 6)
+          }
+          phase.manual = true
+          phase.revisions = Array.isArray(phase.revisions) ? phase.revisions : []
+          phase.revisions.push({ at: now, by: 'user', before, after: { title: phase.title, summary: phase.summary, status: phase.status, nextSteps: [...phase.nextSteps] } })
+          if (phase.revisions.length > 20) phase.revisions = phase.revisions.slice(-20)
+          phase.summaryMeta = { v: 1, by: 'user', at: now, model: null, provider: null, sessionId: null, seq: null, restoredFrom: null }
+          item.status = 'accepted'
+          // 审计 + 可撤销：把改之前的样子一起记下来，撤销时按它回滚（验收 E20-2 的「可撤销」）。
+          // 0.6.0 第三轮返工 R-12：还要记下**写完之后的快照**（after）。撤销时拿它比对当前值，
+          // 才能分辨「迁回之后用户又手改过」——只记 before 的话，撤销会把那期间的编辑一起抹掉。
+          item.accept = {
+            at: now,
+            target,
+            sourceCandidate: item.text,
+            backup,
+            before: { summary: before.summary, nextSteps: before.nextSteps, problemIds: before.problems },
+            after: { summary: phase.summary, nextSteps: Array.isArray(phase.nextSteps) ? [...phase.nextSteps] : [] },
+          }
+          project.updatedAt = now
+          saveJournal(state)
+          note('可能性已迁回主线', { projectId: project.id, phaseId: phase.id, target })
+          return json({ ok: true, dry: false, target, possibility: item, audit: item.accept })
+        }
+        if (pathname.endsWith('/api/possibility/undo')) {
+          const project = state.projects[q.get('projectId')]
+          if (project === undefined) return json({ ok: false, error: 'project-missing' }, 404)
+          const phase = (project.phases ?? []).find((item) => item.id === q.get('phaseId'))
+          if (phase === undefined) return json({ ok: false, error: 'phase-missing' }, 404)
+          const item = phasePossibilities(phase).find((row) => row.id === q.get('possibilityId'))
+          if (item === undefined) return json({ ok: false, error: 'possibility-missing' }, 404)
+          if (item.status !== 'accepted' || item.accept === undefined || item.accept === null) {
+            return json({ ok: false, error: 'not-accepted', detail: '这条候选还没迁回主线，没有可撤销的内容' }, 400)
+          }
+          const accepted = item.accept
+          // 0.6.0 第三轮返工 R-12：撤销前先看「迁回之后有没有人又改过」。
+          // 上一版无条件按 before 覆盖，于是用户 accept 后又手改的摘要/下一步会被一起抹掉，
+          // 而且没有任何提示。这里比对 accept 写完之后留下的 after 快照：
+          //   当前值 === after   → 还是迁回时的样子，可以安全撤销；
+          //   当前值 !== after   → 期间有编辑，默认 409 拒绝，只有 confirm=1 才强制回滚（并回传快照以备追溯）。
+          const afterSnapshot = accepted.after ?? null
+          const currentSummary = typeof phase.summary === 'string' ? phase.summary : ''
+          const currentNextSteps = Array.isArray(phase.nextSteps) ? [...phase.nextSteps] : []
+          const summaryEdited = accepted.target === 'summary' && afterSnapshot !== null && currentSummary !== (afterSnapshot.summary ?? '')
+          const nextStepsEdited = accepted.target === 'nextStep' && afterSnapshot !== null
+            && JSON.stringify(currentNextSteps) !== JSON.stringify(Array.isArray(afterSnapshot.nextSteps) ? afterSnapshot.nextSteps : [])
+          if ((summaryEdited || nextStepsEdited) && q.get('confirm') !== '1') {
+            return json({
+              ok: false,
+              error: 'edited-since-accept',
+              detail: '迁回之后你又改过这一段，直接撤销会把这些修改一起丢掉；确认要回滚再点一次「强制撤销」。',
+              target: accepted.target,
+              current: { summary: currentSummary, nextSteps: currentNextSteps },
+              accepted: afterSnapshot,
+            }, 409)
+          }
+          // 回滚前的现场快照：无论强制与否都回传，方便用户/排障时对照到底丢了什么。
+          const rollbackSnapshot = {
+            summary: currentSummary,
+            nextSteps: currentNextSteps,
+            acceptedSummary: afterSnapshot?.summary ?? null,
+            acceptedNextSteps: Array.isArray(afterSnapshot?.nextSteps) ? [...afterSnapshot.nextSteps] : null,
+            edited: summaryEdited === true || nextStepsEdited === true,
+          }
+          const backup = backupJournal('possibility-undo')
+          if (backup === null) return json({ ok: false, error: 'backup-failed' }, 500)
+          if (accepted.target === 'summary') phase.summary = accepted.before.summary
+          if (accepted.target === 'nextStep') phase.nextSteps = [...accepted.before.nextSteps]
+          if (accepted.target === 'problem') {
+            phase.problems = (Array.isArray(phase.problems) ? phase.problems : []).filter((row) => row.fromPossibility !== item.id)
+          }
+          item.status = 'candidate'
+          item.undo = { at: new Date().toISOString(), backup, forced: rollbackSnapshot.edited === true, rollback: rollbackSnapshot }
+          delete item.accept
+          project.updatedAt = new Date().toISOString()
+          saveJournal(state)
+          note('撤销了可能性迁回', { projectId: project.id, phaseId: phase.id, forced: rollbackSnapshot.edited === true })
+          return json({ ok: true, possibility: item, backup, forced: rollbackSnapshot.edited === true, rollback: rollbackSnapshot })
+        }
+        if (pathname.endsWith('/api/possibility/dismiss')) {
+          const project = state.projects[q.get('projectId')]
+          if (project === undefined) return json({ ok: false, error: 'project-missing' }, 404)
+          const phase = (project.phases ?? []).find((item) => item.id === q.get('phaseId'))
+          if (phase === undefined) return json({ ok: false, error: 'phase-missing' }, 404)
+          const item = phasePossibilities(phase).find((row) => row.id === q.get('possibilityId'))
+          if (item === undefined) return json({ ok: false, error: 'possibility-missing' }, 404)
+          item.status = 'dismissed'
+          item.dismissedAt = new Date().toISOString()
+          project.updatedAt = item.dismissedAt
+          saveJournal(state)
+          return json({ ok: true, possibility: item })
+        }
+        if (pathname.endsWith('/api/ask')) {
+          // 0.6.0 R22：只读，不写 journal、不建会话、不向主会话发消息。
+          // 0.6.0 返工 R-9：会计入 DSH 用量总计（见 answerAsk 与下方 billed 字段）。
+          const project = state.projects[q.get('projectId')] ?? null
+          if (project === null) return json({ ok: false, error: 'project-missing' }, 404)
+          const branchId = q.get('branchId') ?? project.activeBranchId ?? MAIN_BRANCH
+          if (branchOf(project, branchId) === undefined) return json({ ok: false, error: 'branch-missing' }, 404)
+          const question = (q.get('q') ?? '').trim()
+          if (question === '') return json({ ok: false, error: 'empty-question' }, 400)
+          if (question.length > ASK_MAX_CHARS) return json({ ok: false, error: 'question-too-long', limit: ASK_MAX_CHARS }, 414)
+          const streamed = flag('stream')
+          const result = await answerAsk({ project, branchId, question, streamed })
+          if (result.ok !== true) return json({ ok: false, error: result.error, detail: result.detail }, result.status)
+          if (streamed) return result.response
+          // R-9：宿主的 llm/stream 是唯一通道，cost-meter 全局监听它并记账（不认 purpose），
+          // 插件绕不过去。所以这里如实标 billed:true，不再谎称「不计账」。
+          return json({ ok: true, answer: result.answer, model: result.model, recorded: false, billed: true, billedNote: '会计入 DSH 用量总计（宿主唯一通道，无法绕过）' })
         }
         if (pathname.endsWith('/api/artifact/prune')) {
           // t26 ③：一键清理「文件已不存在」的产物记录（只删记录，不动磁盘）。
@@ -2325,9 +3156,14 @@ async function resolvePhaseSource(project, phase) {
           if (project === null) return json({ ok: false, error: 'project-missing' }, 404)
           const phaseOnly = q.get('phaseId') ?? ''
           const dry = flag('dry')
+          // 0.6.0 R21：带上 branchId 就只裁这条分支的阶段。以前一次 prune 会顺手改写
+          // 另一条分支阶段的 artifacts（清理本该是分支内的动作）。
+          const branchOnly = q.get('branchId') ?? ''
+          if (branchOnly !== '' && branchOf(project, branchOnly) === undefined) return json({ ok: false, error: 'branch-missing' }, 404)
+          const scope = branchOnly === '' ? project.phases : branchPhases(project, branchOnly)
           const removed = []
           const pending = []
-          for (const phase of project.phases) {
+          for (const phase of scope) {
             if (phase.deletedAt !== undefined && phase.deletedAt !== null) continue
             if (phaseOnly !== '' && phase.id !== phaseOnly) continue
             const entries = artifactEntries(project.path, phase)
@@ -2342,36 +3178,33 @@ async function resolvePhaseSource(project, phase) {
               item.phase.artifactsPrunedAt = new Date().toISOString()
             }
           }
-          if (removed.length === 0) return json({ ok: true, removed: 0, items: [], dry })
-          if (dry) return json({ ok: true, dry: true, removed: removed.length, items: uslice(removed, 40) })
+          if (removed.length === 0) return json({ ok: true, removed: 0, items: [], dry, branchId: branchOnly === '' ? null : branchOnly })
+          if (dry) return json({ ok: true, dry: true, removed: removed.length, items: uslice(removed, 40), branchId: branchOnly === '' ? null : branchOnly })
           project.updatedAt = new Date().toISOString()
           saveJournal(state)
-          note('产物清理', { projectId: project.id, phaseId: phaseOnly === '' ? null : phaseOnly, removed: removed.length })
-          return json({ ok: true, removed: removed.length, items: uslice(removed, 40) })
+          note('产物清理', { projectId: project.id, phaseId: phaseOnly === '' ? null : phaseOnly, branchId: branchOnly === '' ? null : branchOnly, removed: removed.length })
+          return json({ ok: true, removed: removed.length, items: uslice(removed, 40), branchId: branchOnly === '' ? null : branchOnly })
         }
         if (pathname.endsWith('/api/artifact/open')) {
           const projectId = q.get('projectId') ?? ''
           const name = q.get('name') ?? ''
           const project = state.projects[projectId]
           if (project === undefined) return json({ ok: false, error: 'project-missing' }, 404)
-          const roots = Object.values(state.projects)
-            .map((item) => item.path)
-            .filter((path) => typeof path === 'string' && path !== '')
-          const inside = (path) => roots.some((root) => path === root || path.startsWith(`${root}/`))
-          let target = null
-          const relative = name.includes('/') ? join(project.path, name) : null
-          if (name.startsWith('/')) {
-            if (existsSync(name) && inside(name)) target = name
-          } else if (relative !== null && existsSync(relative) && inside(relative)) {
-            target = relative
-          } else {
-            const [hit] = findFileByName(project.path, name.includes('/') ? basename(name) : name, 1)
-            if (hit !== undefined) target = hit
+          // 0.6.0 R19：只认**本项目**这一个根。0.5.x 允许「任何项目的 path 并集」，
+          // 等于 A 项目的面板能打开 B 项目目录里的文件；递归命中那次更是**完全不校验**。
+          const verdict = resolveArtifactTarget(project.path, name)
+          if (verdict.ok !== true) return json({ ok: false, error: verdict.error, name, detail: verdict.detail }, verdict.status)
+          // 0.6.0 第三轮返工 R-15：可执行/脚本/安装包类一律不开，返回 400 让用户知道原因。
+          const blocked = blockedOpenType(verdict.path)
+          if (blocked !== null) {
+            note('产物打开被拒（可执行类型）', { projectId: project.id, ext: blocked })
+            return json({ ok: false, error: 'blocked-type', name, detail: `这是 ${blocked} 文件（可执行/脚本/安装包），面板不会替你打开它；需要的话请自己在 Finder 里确认后再打开`, ext: blocked }, 400)
           }
-          if (target === null) return json({ ok: false, error: 'not-found', name }, 404)
           const reveal = q.get('reveal') === '1'
-          execFile('open', reveal === true ? ['-R', target] : [target], { detached: true }, () => {})
-          return json({ ok: true, path: target, reveal })
+          // 测试/无人值守环境下不真的拉起 Finder：只做校验并把结论如实返回。
+          const allowOpen = process.env.DSH_PROJECT_JOURNAL_NO_OPEN !== '1'
+          if (allowOpen) execFile('open', reveal === true ? ['-R', verdict.path] : [verdict.path], { detached: true }, () => {})
+          return json({ ok: true, path: verdict.path, reveal, opened: allowOpen })
         }
         if (pathname.endsWith('/api/backups')) {
           return json({ ok: true, dir: BACKUP_DIR, backups: listBackups() })

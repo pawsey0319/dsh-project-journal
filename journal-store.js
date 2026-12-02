@@ -21,10 +21,125 @@ const MAX_BACKUPS = 8
 const MAX_PHASE_TITLE = 40
 const MAX_PHASE_SUMMARY = 900
 const MAX_PROBLEM_TEXT = 600
+// 0.6.0 R20：可能性是「模型可能漏记、但也许有用」的候选，不该无限长。
+// 0.6.0 返工 R-1：这个上限现在是**硬上限**（超了拒绝），不再是「静默砍断」的截断点。
+export const MAX_POSSIBILITY_TEXT = 500
+const MAX_POSSIBILITIES_PER_PHASE = 20
+const MAX_PROJECT_POSSIBILITIES = 200
+// 0.6.0 R23：手动新建阶段的两种模式。
+// record_only   = 只记录：留在时间线/导出/分支种子里，但不进模型归纳上下文；
+// affect_future = 影响后续：以「用户意图」形式进后续归纳与开分支上下文，可让模型回填 fusion。
+export const PHASE_IMPACTS = ['record_only', 'affect_future']
+export const DEFAULT_PHASE_IMPACT = 'record_only'
+
+export function normalizeImpact(value) {
+  return PHASE_IMPACTS.includes(value) ? value : null
+}
+
+/** 旧数据没有 impact 字段：按设计 §7 一律读成「只记录」，不猜成「影响后续」。 */
+export function phaseImpact(phase) {
+  return phase?.impact === 'affect_future' ? 'affect_future' : DEFAULT_PHASE_IMPACT
+}
+
+/**
+ * 0.6.0 返工 R-10：一条手动「影响后续」阶段对下游到底意味着什么。
+ *
+ * 模型回填过 fusion 时，用融合后的摘要 + 影响范围 + 待确认项——那才是模型自己
+ * 归纳出来的意图，也正是「影响后续」这个名字承诺的东西。
+ * 没有 fusion 时只能回落到用户原文，并且**必须**标成未融合：否则下游（归纳上下文、
+ * 开分支种子、告知会话的指令）会把用户随手写的一行字当成已经过模型理解的目标。
+ *
+ * @returns {{fused: boolean, summary: string, scope: string[], pending: string[]}}
+ */
+export function phaseIntent(phase) {
+  const fusion = phase?.fusion !== null && typeof phase?.fusion === 'object' ? phase.fusion : null
+  const fused = typeof fusion?.summary === 'string' ? fusion.summary.trim() : ''
+  if (fused !== '') {
+    return {
+      fused: true,
+      summary: fused,
+      scope: Array.isArray(fusion.scope) ? fusion.scope.filter((item) => typeof item === 'string' && item !== '') : [],
+      pending: Array.isArray(fusion.pending) ? fusion.pending.filter((item) => typeof item === 'string' && item !== '') : [],
+    }
+  }
+  return { fused: false, summary: typeof phase?.summary === 'string' ? phase.summary.trim() : '', scope: [], pending: [] }
+}
+
+/** 把 phaseIntent() 渲染成一行，供带「未融合」标记的场景复用。 */
+export function phaseIntentLine(phase) {
+  const intent = phaseIntent(phase)
+  const body = intent.summary === '' ? '（用户没写具体内容）' : intent.summary
+  return intent.fused ? body : `${body}（未融合：模型还没有归纳这条意图）`
+}
+
 const STATUSES = new Set(['done', 'active', 'planned'])
 
 /** Last loadJournal() failure (corrupt file), or null when loading was fine. */
 let loadError = null
+
+/**
+ * 时间归一（0.6.0 R17）：所有阶段时间统一成「毫秒数字或 null」。
+ * 磁盘上历史数据混着 number 与 ISO 字符串，比较器一律走这里，
+ * 绝不再用 String(...).localeCompare() 排序——那会把 ISO 排到 number 之后。
+ */
+export function normalizeTimestamp(value) {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null
+  if (typeof value === 'string' && value.trim() !== '') {
+    const parsed = Date.parse(value)
+    return Number.isNaN(parsed) ? null : parsed
+  }
+  return null
+}
+
+/**
+ * 时间线排序键（读期计算，不落盘）：最早已知时间优先。
+ * startedAt（含会话事件时间） → endedAt → createdAt；全缺则 null（排末尾）。
+ */
+export function phaseTimelineTime(phase) {
+  const started = normalizeTimestamp(phase?.startedAt)
+  if (started !== null) return started
+  const ended = normalizeTimestamp(phase?.endedAt)
+  if (ended !== null) return ended
+  return normalizeTimestamp(phase?.createdAt)
+}
+
+/**
+ * 面板/导出用的时间元信息（读期计算，不落盘）。
+ * startedSource / endedSource 取值见设计 §4.1；timelineAt 只用于排序。
+ */
+export function phaseTimeMeta(phase) {
+  const startedAt = normalizeTimestamp(phase?.startedAt)
+  const endedAt = normalizeTimestamp(phase?.endedAt)
+  const createdAt = normalizeTimestamp(phase?.createdAt)
+  const meta = phase?.timeMeta !== null && typeof phase?.timeMeta === 'object' ? phase.timeMeta : null
+  const startedSource = meta !== null && meta.startedSource === 'event'
+    ? 'event'
+    : (startedAt !== null ? 'stored' : 'missing')
+  const endedSource = meta !== null && (meta.endedSource === 'event' || meta.endedSource === 'session-lastSummarized')
+    ? meta.endedSource
+    : (endedAt !== null ? 'stored' : 'missing')
+  return {
+    startedAt,
+    endedAt,
+    createdAt,
+    startedSource,
+    endedSource,
+    timelineAt: phaseTimelineTime(phase),
+  }
+}
+
+/** 一组阶段里最常见的开始时间重复了几次（面板据此提示「同一批时间戳」）。 */
+export function duplicateStartCount(phases) {
+  const counts = new Map()
+  for (const phase of Array.isArray(phases) ? phases : []) {
+    const at = normalizeTimestamp(phase?.startedAt)
+    if (at === null) continue
+    counts.set(at, (counts.get(at) ?? 0) + 1)
+  }
+  let worst = 0
+  for (const value of counts.values()) if (value > worst) worst = value
+  return worst
+}
 
 const CORRUPT_PREFIX = 'journal.json.corrupt-'
 
@@ -360,6 +475,153 @@ export function branchPhases(project, branchId) {
     .filter((phase) => phase.deletedAt === undefined || phase.deletedAt === null)
 }
 
+/**
+ * 0.6.0 R20：可能性（possibility）——模型归纳时「没写进主线、但可能有用」的候选。
+ *
+ * 设计取舍：
+ *   - 它**不是问题**，不进未解决计数，也不参与 open 统计（验收 E20-3）。
+ *   - 只有 candidate 卡在「可能性」里；用户点「迁回」先落 draft，二次确认才真的写进
+ *     摘要/问题/下一步；写成功才置 accepted 并留审计字段（谁在什么时候迁到哪）。
+ *   - 来源只认 `model`（模型在 JSON 里给的候选）与 `user`（面板手填），
+ *     两者都必须带来源会话或明确是用户输入，否则整条丢弃（设计 §4.2）。
+ */
+/**
+ * 候选文本归一：只折叠空白、去首尾，**不截断**。
+ *
+ * 0.6.0 返工 R-1：上一版直接 clampText(…, 500)，面板里贴 501 字会被悄悄砍成 500 字收下，
+ * 用户却以为整段都保存了——这是数据静默丢失，和 0.6 系列「消除静默丢失」的目标冲突。
+ * 现在超长一律由调用方明确拒绝（路由 400），模型来源的超长候选则整条丢弃，不做半截兜底。
+ */
+export function normalizePossibilityText(value) {
+  if (typeof value !== 'string') return ''
+  return value.replace(/\s+/g, ' ').trim()
+}
+
+/** 候选文本长度（按码点算，和 UI 的「≤500 字」口径一致；代理对算一个字）。 */
+export function possibilityTextLength(value) {
+  return [...normalizePossibilityText(typeof value === 'string' ? value : '')].length
+}
+
+export function normalizePossibility(raw, { source, sessionId, branchId, at } = {}) {
+  // 模型按 schema 给的是字符串数组（`possibilities: ["..."]`），面板手填给的是对象。
+  const value = typeof raw === 'string' ? { text: raw } : raw
+  if (value === null || typeof value !== 'object') return null
+  const text = normalizePossibilityText(value.text ?? value.statement ?? '')
+  if (text === '') return null
+  // R-1：超长不截断、不兜底，整条不收（路由层会先给出 400 和明确长度）。
+  if ([...text].length > MAX_POSSIBILITY_TEXT) return null
+  const kind = source === 'user' ? 'user' : source === 'model' ? 'model' : null
+  if (kind === null) return null
+  const fromSession = typeof sessionId === 'string' && sessionId !== '' ? sessionId : ''
+  if (fromSession === '' && kind === 'model') return null
+  const status = value.status === 'accepted' || value.status === 'dismissed' ? value.status : 'candidate'
+  // createdAt：用户/导入可以指定（测试与迁移需要），模型不指定就用当前时间。
+  const createdAt = typeof value.createdAt === 'string' && value.createdAt !== '' ? value.createdAt : (at ?? new Date().toISOString())
+  return {
+    id: typeof value.id === 'string' && value.id !== '' ? value.id : newId('po'),
+    text,
+    source: kind,
+    sourceSessionId: fromSession === '' ? null : fromSession,
+    createdAt,
+    status,
+    branchId: typeof branchId === 'string' && branchId !== '' ? branchId : MAIN_BRANCH,
+  }
+}
+
+/** 阶段上的候选列表（读时兜底成空数组，旧数据不用迁移）。 */
+export function phasePossibilities(phase) {
+  return Array.isArray(phase?.possibilities) ? phase.possibilities : []
+}
+
+/** 项目内所有候选（按 branch 过滤），用于上限与归档。 */
+export function projectPossibilities(project, branchId) {
+  const wanted = typeof branchId === 'string' && branchId !== '' ? branchId : null
+  const rows = []
+  for (const phase of project?.phases ?? []) {
+    for (const item of phasePossibilities(phase)) {
+      const itemBranch = typeof item.branchId === 'string' && item.branchId !== '' ? item.branchId : (phase.branchId ?? MAIN_BRANCH)
+      if (wanted !== null && itemBranch !== wanted) continue
+      rows.push({ phase, item })
+    }
+  }
+  return rows
+}
+
+/**
+ * 归档：每阶段最多 20 条、每项目最多 200 条，超出的**只归档最旧的**，
+ * 并把原文、来源、归档时间记进 `phase.possibilityArchive`，不悄悄丢内容。
+ */
+export function prunePossibilities(project, now) {
+  const at = now ?? new Date().toISOString()
+  const archived = []
+  const archiveOf = (phase) => {
+    if (!Array.isArray(phase.possibilityArchive)) phase.possibilityArchive = []
+    return phase.possibilityArchive
+  }
+  // 1) 每阶段上限：保留 accepted + 最新的候选，归档最旧的 candidate。
+  for (const phase of project?.phases ?? []) {
+    const list = phasePossibilities(phase)
+    if (list.length <= MAX_POSSIBILITIES_PER_PHASE) continue
+    const keep = []
+    const drop = []
+    // accepted 一律保留；其余按 createdAt 从新到旧取，凑够上限。
+    const candidates = list.filter((item) => item.status !== 'accepted')
+    const accepted = list.filter((item) => item.status === 'accepted')
+    const sorted = [...candidates].sort((a, b) => String(b.createdAt ?? '').localeCompare(String(a.createdAt ?? '')))
+    const room = Math.max(0, MAX_POSSIBILITIES_PER_PHASE - accepted.length)
+    const keptCandidates = sorted.slice(0, room)
+    const keptIds = new Set([...accepted, ...keptCandidates].map((item) => item.id))
+    for (const item of list) {
+      if (keptIds.has(item.id)) keep.push(item)
+      else drop.push(item)
+    }
+    phase.possibilities = keep
+    const bucket = archiveOf(phase)
+    for (const item of drop) {
+      bucket.push({ ...item, archivedAt: at, archivedReason: 'phase-limit' })
+      archived.push(item)
+    }
+    if (bucket.length > MAX_POSSIBILITIES_PER_PHASE) phase.possibilityArchive = bucket.slice(-MAX_POSSIBILITIES_PER_PHASE)
+  }
+  // 2) 项目上限：只归档 candidate，accepted 不动。
+  const rows = projectPossibilities(project)
+  const candidates = rows.filter((row) => row.item.status !== 'accepted')
+  if (candidates.length > MAX_PROJECT_POSSIBILITIES) {
+    const sorted = [...candidates].sort((a, b) => String(b.item.createdAt ?? '').localeCompare(String(a.item.createdAt ?? '')))
+    const keepIds = new Set(sorted.slice(0, MAX_PROJECT_POSSIBILITIES).map((row) => row.item.id))
+    for (const row of candidates) {
+      if (keepIds.has(row.item.id)) continue
+      row.phase.possibilities = phasePossibilities(row.phase).filter((item) => item.id !== row.item.id)
+      const bucket = archiveOf(row.phase)
+      bucket.push({ ...row.item, archivedAt: at, archivedReason: 'project-limit' })
+      if (bucket.length > MAX_POSSIBILITIES_PER_PHASE) row.phase.possibilityArchive = bucket.slice(-MAX_POSSIBILITIES_PER_PHASE)
+      archived.push(row.item)
+    }
+  }
+  return archived
+}
+
+/** 往一个阶段里加候选（来源校验 + 上限裁剪都在这里收口）。 */
+export function addPossibilities(state, project, phase, list, { source, sessionId, branchId } = {}) {
+  if (!Array.isArray(list) || list.length === 0) return { added: 0, archived: 0 }
+  const now = new Date().toISOString()
+  let added = 0
+  for (const raw of list) {
+    const item = normalizePossibility(raw, { source, sessionId, branchId: branchId ?? phase?.branchId, at: now })
+    if (item === null) continue
+    const existing = phasePossibilities(phase).find((row) => row.text === item.text && row.status === 'candidate')
+    if (existing !== undefined) continue
+    if (!Array.isArray(phase.possibilities)) phase.possibilities = []
+    phase.possibilities.push(item)
+    added += 1
+  }
+  const archived = added > 0 ? prunePossibilities(project, now).length : 0
+  if (added > 0 && state !== null && typeof state === 'object') {
+    project.updatedAt = now
+  }
+  return { added, archived }
+}
+
 export function emptyProject(id, title, path, order) {
   return { id, title, path, order, updatedAt: null, phases: [], branches: [mainBranch()], activeBranchId: MAIN_BRANCH }
 }
@@ -384,6 +646,22 @@ export function ensureProject(state, { id, title, path }, order) {
 }
 
 /** Keep each branch's phases ordered by start time; seq is branch-local. */
+/**
+ * 时间线排序（0.6.0 R17）：按归一化 epoch 升序，缺失时间的阶段排末尾，
+ * 同值一律按进入本次排序前的原数组索引做稳定 tie-break——不伪造先后。
+ */
+function orderByTimeline(phases) {
+  const decorated = phases.map((phase, index) => ({ phase, index, at: phaseTimelineTime(phase) }))
+  decorated.sort((a, b) => {
+    if (a.at === null && b.at === null) return a.index - b.index
+    if (a.at === null) return 1
+    if (b.at === null) return -1
+    if (a.at !== b.at) return a.at - b.at
+    return a.index - b.index
+  })
+  return decorated.map((item) => item.phase)
+}
+
 export function resequence(project) {
   const groups = new Map()
   for (const phase of project.phases) {
@@ -393,21 +671,18 @@ export function resequence(project) {
     groups.get(branchId).push(phase)
   }
   const ordered = []
-  for (const branch of project.branches ?? [mainBranch()]) {
-    const phases = groups.get(branch.id) ?? []
-    phases.sort((a, b) => String(a.startedAt ?? '').localeCompare(String(b.startedAt ?? '')) || a.seq - b.seq)
-    phases.forEach((phase, index) => {
+  const append = (phases) => {
+    orderByTimeline(phases).forEach((phase, index) => {
       phase.seq = index + 1
       ordered.push(phase)
     })
   }
+  for (const branch of project.branches ?? [mainBranch()]) {
+    append(groups.get(branch.id) ?? [])
+  }
   for (const [branchId, phases] of groups) {
     if ((project.branches ?? []).some((branch) => branch.id === branchId)) continue
-    phases.sort((a, b) => String(a.startedAt ?? '').localeCompare(String(b.startedAt ?? '')) || a.seq - b.seq)
-    phases.forEach((phase, index) => {
-      phase.seq = index + 1
-      ordered.push(phase)
-    })
+    append(phases)
   }
   const kept = project.phases.filter((phase) => phase.deletedAt !== undefined && phase.deletedAt !== null)
   project.phases = [...ordered, ...kept]
@@ -440,13 +715,26 @@ export function phaseContext(project, maxPhases) {
 }
 
 export function branchContext(project, branchId, maxPhases) {
+  // 0.6.0 R23：「只记录」的阶段不进模型归纳上下文（用户明确说过这条不该被当成项目进展）。
+  // 「影响后续」的阶段进，但明确标成「用户意图」，让模型把它当约束而不是既成事实。
+  // 0.6.0 返工 R-10：影响后续的阶段优先用 fusion（模型自己归纳过的意图）而不是用户原文，
+  // 融合内容缺失时才回落原文并标「未融合」。
   const phases = branchPhases(project, branchId)
-  if (phases.length === 0) return '（这条分支还没有阶段：这是它的第一个阶段）'
-  return phases
+  const visible = phases.filter((phase) => phase.manual !== true || phaseImpact(phase) === 'affect_future')
+  if (visible.length === 0) return '（这条分支还没有阶段：这是它的第一个阶段）'
+  return visible
     .slice(-Math.max(1, maxPhases))
     .map((phase) => {
       const problems = phase.problems.length === 0 ? '' : `；问题：${phase.problems.map((p) => p.statement).join(' / ')}`
       const next = Array.isArray(phase.nextSteps) && phase.nextSteps.length > 0 ? `；下一步：${phase.nextSteps.slice(0, 3).join(' / ')}` : ''
+      const manual = phase.manual === true && phaseImpact(phase) === 'affect_future'
+      if (manual) {
+        const intent = phaseIntent(phase)
+        const scope = intent.scope.length === 0 ? '' : `；影响范围：${intent.scope.join(' / ')}`
+        const pending = intent.pending.length === 0 ? '' : `；待确认：${intent.pending.join(' / ')}`
+        const label = intent.fused ? '（用户意图·已融合，影响后续）' : '（用户意图·未融合，影响后续）'
+        return `${phase.seq}. [${phase.id}] ${phase.title}${label}（${phase.status}）— ${clampText(phaseIntentLine(phase), 200)}${scope}${pending}${problems}${next}`
+      }
       return `${phase.seq}. [${phase.id}] ${phase.title}（${phase.status}）— ${clampText(phase.summary, 120)}${problems}${next}`
     })
     .join('\n')
@@ -615,6 +903,35 @@ export function applySummary(state, input) {
         }
       }
     }
+    // 0.6.0 R23：「影响后续」的手动阶段可以被模型融合——但只写 fusion 审计字段，
+    // 不覆盖人写的标题/总结/状态。作者标记为 user（内容是人的意图，模型只做了归纳）。
+    if (phase.manual === true && phaseImpact(phase) === 'affect_future' && candidate.fusion !== null && typeof candidate.fusion === 'object') {
+      const meta = input.meta === null || typeof input.meta !== 'object' ? {} : input.meta
+      const fusionSummary = clampText(candidate.fusion.summary, MAX_PHASE_SUMMARY)
+      const fusionScope = Array.isArray(candidate.fusion.scope) ? candidate.fusion.scope.map((item) => clampText(item, 200)).filter((item) => item !== '').slice(0, 8) : []
+      const fusionPending = Array.isArray(candidate.fusion.pending) ? candidate.fusion.pending.map((item) => clampText(item, 200)).filter((item) => item !== '').slice(0, 8) : []
+      phase.fusion = {
+        at: now,
+        by: 'model',
+        model: typeof meta.model === 'string' && meta.model !== '' ? meta.model : null,
+        provider: typeof meta.provider === 'string' && meta.provider !== '' ? meta.provider : null,
+        sessionId: sessionId === undefined || sessionId === null ? null : String(sessionId),
+        summary: fusionSummary,
+        scope: fusionScope,
+        pending: fusionPending,
+      }
+      phase.summaryMeta = {
+        v: 1,
+        by: 'user',
+        at: now,
+        model: typeof meta.model === 'string' && meta.model !== '' ? meta.model : null,
+        provider: typeof meta.provider === 'string' && meta.provider !== '' ? meta.provider : null,
+        sessionId: sessionId === undefined || sessionId === null ? null : String(sessionId),
+        seq: Number.isFinite(Number(source?.seq)) ? Number(source.seq) : null,
+        restoredFrom: null,
+        fused: true,
+      }
+    }
     if (Array.isArray(candidate.nextSteps) && phase.manual !== true) {
       const steps = candidate.nextSteps
         .map((step) => clampText(step, 120))
@@ -622,7 +939,8 @@ export function applySummary(state, input) {
         .slice(0, 6)
       if (steps.length > 0) phase.nextSteps = steps
     }
-    if (Array.isArray(candidate.artifacts)) {
+    // 0.6.0 R23：手动阶段（「只记录」/「影响后续」）的产物记录是人写的，模型不能往里塞。
+    if (phase.manual !== true && Array.isArray(candidate.artifacts)) {
       for (const artifact of candidate.artifacts) {
         const value = clampText(artifact, 160)
         if (value !== '' && !phase.artifacts.includes(value)) phase.artifacts.push(value)
@@ -669,6 +987,15 @@ export function applySummary(state, input) {
         known.add(key)
       }
     }
+    // 0.6.0 R20：模型在同一个 JSON 里可以给 possibilities（它觉得可能漏记、但也许有用的东西）。
+    // 这些只进候选，不动摘要/问题/下一步——迁回是用户的一次明确动作。
+    if (Array.isArray(candidate.possibilities) && candidate.possibilities.length > 0) {
+      addPossibilities(state, project, phase, candidate.possibilities, {
+        source: 'model',
+        sessionId: String(sessionId ?? ''),
+        branchId: phase.branchId ?? branchId,
+      })
+    }
     // active 阶段没有 nextSteps 时，用未解决的问题兜底，保证「接下来做什么」不为空。
     if (phase.manual !== true && phase.status === 'active' && (!Array.isArray(phase.nextSteps) || phase.nextSteps.length === 0)) {
       const open = (Array.isArray(phase.problems) ? phase.problems : [])
@@ -692,6 +1019,53 @@ export function problemConfidence(problem) {
   if (problem === null || typeof problem !== 'object') return 'inferred'
   if (problem.confidence === 'evidenced' || problem.confidence === 'inferred') return problem.confidence
   return typeof problem.quote === 'string' && problem.quote.trim() !== '' ? 'evidenced' : 'inferred'
+}
+
+/**
+ * 0.6.0 R21：分支派生统计。设计 §3.6 要求「所有派生统计、问题计数、推断计数、
+ * possibilities、artifact 清理和上下文均调用 branchPhases(project, branchId)」。
+ * 这里把口径收在一处，避免各处各自遍历 project.phases 造成跨分支串味。
+ */
+export function branchStats(project, branchId) {
+  const phases = branchPhases(project, branchId)
+  let open = 0
+  let openInferred = 0
+  let nextSteps = 0
+  let candidates = 0
+  let artifacts = 0
+  for (const phase of phases) {
+    for (const problem of Array.isArray(phase.problems) ? phase.problems : []) {
+      if (problem.status !== 'open') continue
+      open += 1
+      if (problemConfidence(problem) === 'inferred') openInferred += 1
+    }
+    if (Array.isArray(phase.nextSteps)) nextSteps += phase.nextSteps.length
+    candidates += phasePossibilities(phase).filter((item) => item.status === 'candidate').length
+    if (Array.isArray(phase.artifacts)) artifacts += phase.artifacts.length
+  }
+  const last = phases.slice(-1)[0] ?? null
+  return {
+    branchId,
+    // 同一批共用时间戳的阶段数（>1 时界面提示「同一批时间戳」，不假装有先后）。
+    duplicateStarts: duplicateStartCount(phases),
+    phaseCount: phases.length,
+    currentPhaseId: last === null ? null : last.id,
+    // open = 有原话（evidenced）口径，openAll = 含推测；与 evidenceReport 的字段名保持一致。
+    open: open - openInferred,
+    openAll: open,
+    openInferred,
+    nextSteps,
+    candidates,
+    artifacts,
+  }
+}
+
+/** 项目下每条分支的一组计数（UI 角标与 /api/state 共用）。 */
+export function projectBranchStats(project) {
+  const branches = Array.isArray(project?.branches) && project.branches.length > 0 ? project.branches : [mainBranch()]
+  const stats = {}
+  for (const branch of branches) stats[branch.id] = branchStats(project, branch.id)
+  return stats
 }
 
 /** 一条 artifacts 记录的磁盘存在性（t26 ③）：面板据此置灰并提供清理。 */
@@ -723,13 +1097,24 @@ export const SUMMARY_AUTHORS = ['model', 'user', 'restore', 'unknown']
  * 面板/导出看到的作者元信息：永远返回一个对象。
  * 旧数据缺失或非法时给兜底并标 `inferred:true`——兜底只在内存里，不回写磁盘。
  */
+/**
+ * 把任意历史时间值转成可展示的字符串：ISO 原样保留，数字转 ISO，非法/缺失给 null。
+ * 0.6.0 之前 122/123 个阶段的 startedAt 是 number，旧代码只认 string → 面板必然显示「时间未知」。
+ */
+export function timestampText(value) {
+  const at = normalizeTimestamp(value)
+  if (at === null) return null
+  if (typeof value === 'string' && value.trim() !== '') return value
+  return new Date(at).toISOString()
+}
+
 export function phaseSummaryMeta(phase) {
   const meta = phase?.summaryMeta
-  if (meta !== null && typeof meta === 'object' && typeof meta.at === 'string' && meta.at !== '') {
+  if (meta !== null && typeof meta === 'object' && timestampText(meta.at) !== null) {
     return {
       v: 1,
       by: SUMMARY_AUTHORS.includes(meta.by) ? meta.by : 'unknown',
-      at: meta.at,
+      at: timestampText(meta.at),
       model: typeof meta.model === 'string' && meta.model !== '' ? meta.model : null,
       provider: typeof meta.provider === 'string' && meta.provider !== '' ? meta.provider : null,
       sessionId: typeof meta.sessionId === 'string' && meta.sessionId !== '' ? meta.sessionId : null,
@@ -738,9 +1123,7 @@ export function phaseSummaryMeta(phase) {
       inferred: false,
     }
   }
-  const at = typeof phase?.updatedAt === 'string' && phase.updatedAt !== ''
-    ? phase.updatedAt
-    : (typeof phase?.startedAt === 'string' && phase.startedAt !== '' ? phase.startedAt : null)
+  const at = timestampText(phase?.updatedAt) ?? timestampText(phase?.startedAt)
   return {
     v: 1,
     by: phase?.manual === true ? 'user' : 'unknown',
@@ -765,12 +1148,18 @@ export function phaseBrief(phase, projectPath) {
     status: phase.status,
     startedAt: phase.startedAt,
     endedAt: phase.endedAt,
+    timeMeta: phaseTimeMeta(phase),
     sessions: phase.sessions,
     artifacts: phase.artifacts,
     artifactStatus: artifactEntries(projectPath, phase),
     manual: phase.manual === true,
+    impact: phaseImpact(phase),
+    fusion: phase.fusion ?? null,
+    steer: phase.steer ?? null,
     summaryMeta: phaseSummaryMeta(phase),
     nextSteps: Array.isArray(phase.nextSteps) ? phase.nextSteps : [],
+    possibilities: phasePossibilities(phase),
+    possibilityArchiveCount: Array.isArray(phase.possibilityArchive) ? phase.possibilityArchive.length : 0,
     problems: (Array.isArray(phase.problems) ? phase.problems : []).map((problem) => ({
       ...problem,
       confidence: problemConfidence(problem),

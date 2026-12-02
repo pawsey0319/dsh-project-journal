@@ -104,6 +104,26 @@ window.__ModuleLoader__.load({
       'project-has-sessions': '项目里还有会话，先把会话迁走再删记录',
       'project-path-in-workspace': '项目目录仍被工作区里的项目使用，不能删记录',
       'backup-failed': '删除前的备份没写成，已中止（数据未动）',
+      'text-too-long': '候选文字太长了（每条最多 500 字），请删减后再保存',
+      'bad-source': '候选来源不合法（只能是 user 或 model）',
+      'empty-text': '候选内容不能为空',
+      'duplicate-or-invalid': '这条候选和已有的一样，或内容不合法',
+      // 0.6.0 第三轮返工：这三个错误的具体原因只有服务端知道（哪两条分支、改过什么、什么后缀），
+      // 所以文案只是兜底，真正给用户看的是 describeError() 取到的 error.detail。
+      'branch-mismatch': '这条阶段和当前会话不在同一条分支上',
+      'edited-since-accept': '迁回之后你又改过这一段，撤销会丢掉那些修改',
+      'blocked-type': '这个文件类型（可执行/脚本/安装包）不允许从面板打开',
+    }
+
+    // 0.6.0 第三轮返工 R-11/R-12/R-15：这些错误的「为什么」在 detail 里（含具体分支名、编辑内容、
+    // 文件后缀），只显示错误码等于让用户猜。其余错误仍走 ERROR_TEXT 的固定中文，避免内部异常串外泄。
+    const DETAIL_CODES = new Set(['branch-mismatch', 'edited-since-accept', 'blocked-type', 'outside-project', 'not-found', 'session-unavailable', 'steer-failed', 'question-too-long', 'ask-timeout'])
+    function describeError(error) {
+      const code = typeof error?.code === 'string' ? error.code : ''
+      const detail = typeof error?.detail === 'string' && error.detail.trim() !== '' ? error.detail : ''
+      if (detail !== '' && (DETAIL_CODES.has(code) || ERROR_TEXT[code] === undefined)) return detail
+      if (ERROR_TEXT[code] !== undefined) return ERROR_TEXT[code]
+      return String(error?.message ?? error)
     }
 
     // ------------------------------------------------------- 纯函数（可直接单测）
@@ -229,6 +249,17 @@ window.__ModuleLoader__.load({
       failureDismissed: false,
       revisions: {},
       orphans: null,
+      // 0.6.0 R20：可能性（候选）页签的本地状态
+      possibilityText: '',
+      possibilityTarget: 'summary',
+      possibilityConfirmId: null,
+      // 0.6.0 R22：面板内 AI 问答。状态只活在这个面板里：关闭面板就清空，
+      // 不落 journal、不建会话、不向主会话发消息（验收 G22）。
+      askQuestion: '',
+      askAnswer: '',
+      askBusy: false,
+      askError: null,
+      askTimer: null,
       stats: { refresh: 0, notModified: 0, coalesced: 0, failed: 0, lastAt: null },
     }
     const subscribers = new Set()
@@ -353,11 +384,13 @@ window.__ModuleLoader__.load({
           beacon(name)
           const result = typeof run === 'function' ? run(event) : undefined
           if (result !== null && typeof result === 'object' && typeof result.catch === 'function') {
-            result.catch((error) => setState({ error: `操作失败：${uslice(String(error?.message ?? error), 120)}` }))
+            // 0.6.0 第三轮返工：走 describeError，别再一律糊成「操作失败：请求失败（HTTP 409）」——
+            // 分支不一致、迁回后又改过、可执行文件被拒这三种情况，原因全在服务端的 detail 里。
+            result.catch((error) => setState({ error: `操作失败：${uslice(describeError(error), 200)}` }))
           }
           return result
         } catch (error) {
-          setState({ error: `操作失败：${uslice(String(error?.message ?? error), 120)}` })
+          setState({ error: `操作失败：${uslice(describeError(error), 200)}` })
           return undefined
         }
       }
@@ -402,7 +435,119 @@ window.__ModuleLoader__.load({
     }
     function closePanel() {
       beacon('panel-close')
-      setState({ open: false, moveSessionId: null, forkDraft: null, editingPhaseId: null, editingProblemId: null, diffBranchId: null, gufaUnderlay: false })
+      // R22：问答是一次性的，关面板即丢弃（不写 journal、不建会话）。
+      abortAsk()
+      setState({ open: false, moveSessionId: null, forkDraft: null, editingPhaseId: null, editingProblemId: null, diffBranchId: null, gufaUnderlay: false, askQuestion: '', askAnswer: '', askBusy: false, askError: null })
+    }
+
+    // ---------------------------------------------------------------- ask（R22）
+    let askController = null
+
+    function abortAsk() {
+      if (askController !== null) {
+        try {
+          askController.abort()
+        } catch {}
+        askController = null
+      }
+      if (store.askTimer !== null) {
+        clearTimeout(store.askTimer)
+        setState({ askTimer: null })
+      }
+      if (store.askBusy === true) setState({ askBusy: false })
+    }
+
+    // 0.6.0 返工 R-3：问题走 GET query，宿主的 URL 上限约 16KB。
+    // 中文经 encodeURIComponent 后一个字变 9 个字符，1800 字 ≈ 16.3KB 会被宿主直接 431，
+    // 用户只看到「请求失败」，看不到我们准备好的「问题过长」。所以发送前先在本地预检：
+    // 阈值取 14000（低于 16000 留出 URL 其它参数与协议头的余量），超了就不发请求、直接提示缩短。
+    const ASK_QUERY_LIMIT = 14000
+
+    function askQueryLength(question) {
+      return encodeURIComponent(String(question ?? '')).length
+    }
+
+    function askQueryTooLong(question) {
+      return askQueryLength(question) > ASK_QUERY_LIMIT
+    }
+
+    // 0.6.0 返工 R-8a：面板走**真流式**——先请求 stream=1，用 ReadableStream reader 逐块
+    // 渲染（首块到达就显示，后续块按序拼接）。服务端如果不支持流式（旧宿主 / 非 200 / 不是
+    // text/plain），再退回一次性 JSON。
+    async function runAsk(project, branchId) {
+      const question = String(store.askQuestion ?? '').trim()
+      if (question === '' || store.askBusy === true) return
+      if (askQueryTooLong(question)) {
+        setState({ askBusy: false, askAnswer: '', askError: `问题太长（编码后 ${askQueryLength(question)} 字符，上限 ${ASK_QUERY_LIMIT}），请缩短问题后再提问。` })
+        beacon('ask-query-too-long')
+        return
+      }
+      abortAsk()
+      const controller = new AbortController()
+      askController = controller
+      const timer = setTimeout(() => {
+        try {
+          controller.abort()
+        } catch {}
+      }, 32000)
+      setState({ askBusy: true, askAnswer: '', askError: null, askTimer: timer })
+      const base = await ensureBase()
+      const query = `projectId=${encodeURIComponent(project.id)}&branchId=${encodeURIComponent(branchId)}&q=${encodeURIComponent(question)}`
+      try {
+        let streamed = false
+        try {
+          const response = await fetch(`${base}/api/ask?${query}&stream=1`, { signal: controller.signal, headers: { accept: 'text/plain' } })
+          if (response.ok === true && (response.headers.get('content-type') ?? '').includes('text/plain') && response.body !== null) {
+            streamed = true
+            const reader = response.body.getReader()
+            const decoder = new TextDecoder()
+            let answer = ''
+            for (;;) {
+              const step = await reader.read()
+              if (step.done === true) break
+              const piece = decoder.decode(step.value, { stream: true })
+              if (piece === '') continue
+              answer += piece
+              // 首块到达即显示：每读完一块就 setState 一次，UI 跟着长。
+              setState({ askBusy: true, askAnswer: answer })
+            }
+            const tail = decoder.decode()
+            if (tail !== '') answer += tail
+            if (answer.trim() === '') {
+              setState({ askBusy: false, askError: '模型没有返回内容，本次问答未完成、未记录' })
+              beacon('ask-empty')
+              return
+            }
+            setState({ askBusy: false, askAnswer: answer, askError: null })
+            return
+          }
+        } catch (error) {
+          if (controller.signal.aborted === true) throw error
+          // 流式没跑起来（网络层/宿主不支持）：落到下面的非流式回退。
+        }
+        if (streamed !== true) {
+          const response = await fetch(`${base}/api/ask?${query}`, { signal: controller.signal })
+          const text = await response.text()
+          let payload = null
+          try {
+            payload = JSON.parse(text)
+          } catch {}
+          if (response.ok !== true || payload?.ok !== true) {
+            setState({ askBusy: false, askError: payload?.detail ?? payload?.error ?? `问答失败（HTTP ${response.status}）` })
+            beacon('ask-error')
+            return
+          }
+          setState({ askBusy: false, askAnswer: String(payload.answer ?? ''), askError: null })
+        }
+      } catch (error) {
+        const aborted = controller.signal.aborted === true
+        setState({ askBusy: false, askError: aborted ? '本次问答超时，未完成、未记录' : `问答未完成：${uslice(String(error?.message ?? error), 120)}` })
+        beacon(aborted ? 'ask-timeout' : 'ask-failed')
+      } finally {
+        clearTimeout(timer)
+        if (askController === controller) askController = null
+        if (store.askTimer === timer) setState({ askTimer: null })
+      }
     }
 
     function useStore() {
@@ -440,6 +585,15 @@ window.__ModuleLoader__.load({
      深色主题近白(#f9fafb)，所以「填色块上的文字」必须跟着底色反相 = 用 bg-base。 */
   --pj-on-accent:var(--pj-bg,#fff);
   --pj-on-warn:ButtonText;
+  /* 0.6.0 R18：阶段状态色。DSH 没有「候选/分叉」这类别名，所以这两个值在本层写死，
+     其余仍取系统语义别名；规则体一律只写 var(--pj-*)。
+     选中间调，浅色/深色底上都能读，不依赖某个主题的明暗。 */
+  --pj-state-active:var(--pj-accent);
+  --pj-state-done:var(--pj-success);
+  --pj-state-problem:var(--pj-danger);
+  --pj-state-possibility:#7c5cff;
+  --pj-state-fork:#d98324;
+  --pj-spine:color-mix(in srgb,var(--pj-border-strong) 55%,transparent);
 }
 .pj-root{position:fixed;inset:0;z-index:2147483640;pointer-events:auto;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,.5)}
 .pj-panel{width:min(1180px,94vw);height:min(780px,90vh);display:flex;flex-direction:column;border-radius:14px;overflow:hidden;background:var(--pj-surface);color:var(--pj-text);border:1px solid var(--pj-border);box-shadow:0 24px 80px rgba(0,0,0,.55);font-size:13px}
@@ -607,6 +761,10 @@ window.__ModuleLoader__.load({
 .pj-top-tab{appearance:none;height:26px;padding:0 10px;border-radius:999px;border:1px solid transparent;background:transparent;color:var(--pj-text-secondary);cursor:pointer;font-size:12px;white-space:nowrap}
 .pj-top-tab:hover{background:var(--pj-hover);color:var(--pj-text)}
 .pj-top-tab.on{border-color:var(--pj-border-l1);background:var(--pj-surface-raise);color:var(--pj-text)}
+.pj-top-tab:focus-visible{outline:2px solid var(--pj-accent);outline-offset:2px}
+.pj-top-tab.branch{position:relative}
+.pj-top-tab.branch::before{content:"";display:inline-block;width:6px;height:6px;border-radius:50%;background:var(--pj-state-fork);margin-right:6px;vertical-align:middle}
+.pj-chip:focus-visible,.pj-btn:focus-visible,.pj-ins-tab:focus-visible,.pj-rail-row:focus-visible{outline:2px solid var(--pj-accent);outline-offset:2px}
 .pj-top-search{width:190px;height:28px;border-radius:8px;border:1px solid var(--pj-border-l1);background:var(--pj-surface-platform);color:var(--pj-text);padding:0 9px;font-size:12px;outline:none}
 .pj-top-search:focus{border-color:var(--pj-accent)}
 .pj-top-status{display:inline-flex;align-items:center;gap:5px;font-size:11px;color:var(--pj-text-tertiary);cursor:default}
@@ -633,21 +791,41 @@ window.__ModuleLoader__.load({
 .pj-rail-foot{border-top:1px solid var(--pj-border);padding:5px 7px;display:flex;flex-direction:column;gap:1px}
 .pj-tl{display:flex;flex-direction:column;min-height:0}
 .pj-tl-scroll{flex:1;overflow:auto;padding:12px 16px 22px}
-.pj-tl-fold{display:flex;align-items:center;gap:8px;color:var(--pj-text-tertiary);font-size:11.5px;padding:2px 0 12px 24px}
+/* 分支前缀窄色带：只给「这条线是从别人那里接过来的」一个视觉锚点，不画第二条竖线。 */
+.pj-tl-fold{display:flex;align-items:center;gap:8px;color:var(--pj-text-tertiary);font-size:11.5px;padding:2px 0 12px 24px;border-left:2px solid var(--pj-state-fork);margin-left:6px;padding-left:18px}
 .pj-tl-fold i{height:1px;flex:1;background:var(--pj-border);display:block}
+.pj-tl-samebatch{color:var(--pj-state-fork)}
+.pj-tl-legend{display:flex;align-items:center;gap:5px;flex-wrap:wrap;color:var(--pj-text-tertiary);font-size:10.5px;padding:0 0 10px 24px;line-height:1.6}
+/* 0.6.0 R18：一条主线 + 每个节点一个状态点。没有画布、没有卡片墙——
+   竖线是 1px 主线，节点是行内卡片，宽度跟着中栏走。 */
 .pj-tl-node{position:relative;padding-left:24px;margin-bottom:6px}
-.pj-tl-node::before{content:"";position:absolute;left:6px;top:0;bottom:-6px;width:2px;background:var(--pj-border)}
+.pj-tl-node::before{content:"";position:absolute;left:6px;top:0;bottom:-6px;width:1px;background:var(--pj-spine)}
 .pj-tl-node:last-child::before{bottom:50%}
-.pj-tl-knob{position:absolute;left:1px;top:14px;width:12px;height:12px;border-radius:50%;background:var(--pj-surface);border:2px solid var(--pj-border-strong);z-index:1}
-.pj-tl-node.on .pj-tl-knob{border-color:var(--pj-accent);background:var(--pj-accent)}
-.pj-tl-node.done .pj-tl-knob{border-color:var(--pj-success)}
+.pj-tl-knob{position:absolute;left:2px;top:14px;width:11px;height:11px;border-radius:50%;background:var(--pj-surface);border:2px solid var(--pj-node,var(--pj-border-strong));z-index:1}
+/* 状态色只在这四条里选，其它地方一律继承。 */
+.pj-tl-node.active{--pj-node:var(--pj-state-active)}
+.pj-tl-node.done{--pj-node:var(--pj-state-done)}
+.pj-tl-node.has-problem{--pj-node:var(--pj-state-problem)}
+.pj-tl-node.has-pos{--pj-node:var(--pj-state-possibility)}
+.pj-tl-node.on .pj-tl-knob{background:var(--pj-node,var(--pj-accent));box-shadow:0 0 0 3px color-mix(in srgb,var(--pj-node,var(--pj-accent)) 22%,transparent)}
+.pj-tl-node.forked::before{background:linear-gradient(to bottom,var(--pj-state-fork),var(--pj-spine));width:2px}
+.pj-tl-node.prefix{opacity:.72}
+.pj-tl-node:focus-visible{outline:2px solid var(--pj-accent);outline-offset:2px;border-radius:10px}
 .pj-tl-card{border:1px solid var(--pj-border-l1);background:var(--pj-surface-raise);border-radius:10px;padding:9px 11px;cursor:pointer}
 .pj-tl-card:hover{border-color:var(--pj-border-strong)}
-.pj-tl-node.on .pj-tl-card{border-color:var(--pj-accent)}
+.pj-tl-node.on .pj-tl-card{border-color:var(--pj-node,var(--pj-accent));box-shadow:inset 2px 0 0 var(--pj-node,var(--pj-accent))}
+.pj-tl-line{width:1px;height:7px;background:var(--pj-spine);margin-left:6px;display:block}
+.pj-tl-badge.pos{color:var(--pj-state-possibility);border-color:color-mix(in srgb,var(--pj-state-possibility) 45%,transparent)}
+.pj-tl-badge.fork{color:var(--pj-state-fork);border-color:color-mix(in srgb,var(--pj-state-fork) 45%,transparent)}
 .pj-tl-h{display:flex;align-items:center;gap:7px;min-width:0}
 .pj-tl-idx{color:var(--pj-text-tertiary);font-size:11px;font-variant-numeric:tabular-nums;width:16px;flex:0 0 16px}
 .pj-tl-title{font-size:13px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .pj-tl-sum{color:var(--pj-text-secondary);font-size:11.5px;margin-top:3px;padding-left:23px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pj-tl-time{display:flex;align-items:center;gap:5px;flex-wrap:wrap;font-size:11px;margin-top:4px;padding-left:23px;color:var(--pj-text-secondary);font-variant-numeric:tabular-nums}
+.pj-tl-t{color:var(--pj-text-secondary)}
+.pj-tl-t.miss{color:var(--pj-warn)}
+.pj-tl-src{color:var(--pj-text-tertiary);font-size:10px;border:1px solid var(--pj-border);border-radius:5px;padding:0 4px;line-height:1.5}
+.pj-tl-sep{color:var(--pj-text-tertiary)}
 .pj-tl-badges{display:flex;gap:5px;flex-wrap:wrap;padding-left:23px;margin-top:5px}
 .pj-tl-badge{font-size:10.5px;color:var(--pj-text-tertiary);border:1px solid var(--pj-border);border-radius:6px;padding:0 5px}
 .pj-tl-badge.warn{color:var(--pj-warn);border-color:color-mix(in srgb,var(--pj-warn) 45%,transparent)}
@@ -671,6 +849,12 @@ window.__ModuleLoader__.load({
 .pj-item{border:1px solid var(--pj-border-l1);border-radius:8px;padding:7px 8px;margin-bottom:5px;background:var(--pj-surface-platform)}
 .pj-item-t{font-size:12.5px}
 .pj-item-s{color:var(--pj-text-secondary);font-size:11.5px;margin-top:3px}
+/* 0.6.0 R19：正文里的链接与本地文件。链接用下划线 + 强调色，文件按钮用虚线边框区分。 */
+.pj-link{color:var(--pj-accent);text-decoration:underline;text-underline-offset:2px;word-break:break-all}
+.pj-link:hover{text-decoration-thickness:2px}
+.pj-link:focus-visible{outline:2px solid var(--pj-accent);outline-offset:2px;border-radius:4px}
+.pj-link-file{appearance:none;border:1px dashed var(--pj-border-strong);background:transparent;border-radius:6px;padding:0 4px;font-size:inherit;font-family:inherit;cursor:pointer;color:var(--pj-text-secondary);word-break:break-all}
+.pj-link-file:hover{border-color:var(--pj-accent);color:var(--pj-accent)}
 /* 固定外框、独立滚动：标题栏 / 横幅 / 页脚不与正文争抢最小内容高度。 */
 .pj-top{flex:0 0 auto;min-height:54px;flex-wrap:wrap;padding:10px 13px;position:relative}
 .pj-top > .pj-icon,.pj-top > .pj-btn{flex-shrink:0}
@@ -755,11 +939,134 @@ window.__ModuleLoader__.load({
         h('path', { d: 'M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2' }),
       )
 
+    // 0.6.0 R17：历史阶段的 startedAt 大多是 number（毫秒），旧实现只认字符串，
+    // 于是时间线 chip 为空、详情显示「—」。这里统一接受 number / ISO 字符串 / Date。
     function timeText(value) {
-      if (typeof value !== 'string' || value === '') return ''
-      const date = new Date(value)
+      if (value === null || value === undefined || value === '') return ''
+      const date = value instanceof Date ? value : new Date(value)
       if (Number.isNaN(date.getTime())) return ''
       return date.toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })
+    }
+
+    // 时间来源文案：让「这个时间是真的、推的、还是压根没有」一眼可见。
+    const TIME_SOURCE_TEXT = {
+      event: '会话事件',
+      stored: '已存',
+      inferred: '推断',
+      missing: '缺失',
+      'session-lastSummarized': '末次归纳',
+    }
+    function timeSourceText(source) {
+      return TIME_SOURCE_TEXT[source] ?? '缺失'
+    }
+
+    // 一个阶段的时间结论：开始 / 结束，缺就写明缺什么，绝不静默留空。
+    function phaseTimeParts(phase) {
+      const meta = phase?.timeMeta ?? null
+      const startedAt = meta !== null && typeof meta === 'object' ? meta.startedAt : null
+      const endedAt = meta !== null && typeof meta === 'object' ? meta.endedAt : null
+      const startText = timeText(startedAt)
+      const endText = timeText(endedAt)
+      const startedSource = meta !== null && typeof meta === 'object' ? meta.startedSource : undefined
+      const endedSource = meta !== null && typeof meta === 'object' ? meta.endedSource : undefined
+      return {
+        startText: startText === '' ? '时间未知' : startText,
+        startSource: timeSourceText(startedSource),
+        startMissing: startText === '',
+        endText: endText === '' ? '未结束' : endText,
+        endSource: timeSourceText(endedSource),
+        endMissing: endText === '',
+      }
+    }
+
+    // 0.6.0 R19：把纯文本切成「文字 / http(s) 链接 / 本地路径」三种 token。
+    //
+    // 为什么不用现成的 linkify：阶段总结里中文和 URL 是黏在一起的（`…见 https://x/a?q=1#x中文`），
+    // 按空白切会把整句中文吞进链接。这里的终止符**包含 CJK 与全角标点**，
+    // 于是「URL 后面紧跟中文」会在第一个汉字处断开——URL 逐字保留，中文留在正文。
+    //
+    // 顺序按计划固定：先 URL 再路径。否则 `https://x/Users/a` 里的 `/Users/a` 会先被路径规则吃掉。
+    const RICH_STOP = '\\s<>"\'`\u3000-\u303f\u4e00-\u9fff\uff00-\uffef'
+    const RICH_URL_RE = new RegExp(`https?://[^${RICH_STOP}]+`, 'g')
+    const RICH_PATH_RE = new RegExp(`(?<![.\\w/])(?:~/|/Users/|/tmp/|/Applications/|\\./)[A-Za-z0-9._~/\\-]+`, 'g')
+
+    function trimTrailing(value) {
+      let text = value
+      // 句末的标点不算进链接；括号只在「开了没闭」时去掉右括号。
+      while (text.length > 0 && '.,;:!?，。；：！？'.includes(text[text.length - 1])) text = text.slice(0, -1)
+      if (text.endsWith(')') && (text.match(/\(/g) ?? []).length < (text.match(/\)/g) ?? []).length) text = text.slice(0, -1)
+      return text
+    }
+
+    function isSafeLocalPath(value) {
+      const text = String(value ?? '')
+      if (text === '' || text.includes('\u0000')) return false
+      // `../escape` 这类穿越一律不变成可点按钮；越界判定在服务端还有一次，这里先不制造假入口。
+      if (text.includes('/../') || text.endsWith('/..') || text.startsWith('../')) return false
+      return true
+    }
+
+    function richTextTokens(text) {
+      const source = typeof text === 'string' ? text : ''
+      if (source === '') return []
+      const hits = []
+      for (const match of source.matchAll(RICH_URL_RE)) {
+        const raw = match[0]
+        const value = trimTrailing(raw)
+        if (value.length <= 'https://'.length) continue
+        hits.push({ start: match.index, end: match.index + value.length, type: 'url', value })
+      }
+      for (const match of source.matchAll(RICH_PATH_RE)) {
+        const value = trimTrailing(match[0])
+        if (value.length < 3 || !isSafeLocalPath(value)) continue
+        // 已经被 URL 覆盖的部分不再算路径。
+        if (hits.some((hit) => match.index >= hit.start && match.index < hit.end)) continue
+        hits.push({ start: match.index, end: match.index + value.length, type: 'path', value })
+      }
+      hits.sort((a, b) => a.start - b.start)
+      const tokens = []
+      let cursor = 0
+      for (const hit of hits) {
+        if (hit.start < cursor) continue
+        if (hit.start > cursor) tokens.push({ type: 'text', value: source.slice(cursor, hit.start) })
+        tokens.push({ type: hit.type, value: hit.value })
+        cursor = hit.end
+      }
+      if (cursor < source.length) tokens.push({ type: 'text', value: source.slice(cursor) })
+      return tokens
+    }
+
+    // 渲染：链接走系统默认浏览器（新标签 + noopener），本地文件走后端 open（服务端再校验一次根目录）。
+    // 纯文本部分一律保留换行，不做富文本/Markdown——这里的输入是模型写的，不允许它注入 DOM。
+    function renderRichText(text, context) {
+      const tokens = richTextTokens(text)
+      if (tokens.length === 0) return null
+      const project = context?.project ?? null
+      return tokens.map((token, index) => {
+        if (token.type === 'text') return token.value
+        if (token.type === 'url') {
+          return h('a', {
+            key: `u${index}`,
+            className: 'pj-link',
+            href: token.value,
+            target: '_blank',
+            rel: 'noopener noreferrer',
+            title: token.value,
+            onClick: stopClickBubble,
+          }, token.value)
+        }
+        return h('button', {
+          key: `p${index}`,
+          className: 'pj-link pj-link-file',
+          type: 'button',
+          title: `打开：${token.value}`,
+          onClick: act('rich-file-open', (event) => {
+            event.stopPropagation()
+            if (project === null) return undefined
+            return openArtifact(project, token.value)
+          }),
+        }, `📄 ${token.value}`)
+      })
     }
 
     function currentPhase(project) {
@@ -804,18 +1111,52 @@ window.__ModuleLoader__.load({
       return (phase.problems ?? []).filter((problem) => confidenceOf(problem) === 'inferred')
     }
 
-    function problemOpenCount(project) {
-      let count = 0
-      for (const phase of project.phases) {
-        for (const problem of evidencedProblems(phase)) if (problem.status === 'open') count += 1
-      }
-      return count
+    // 0.6.0 R20：候选（还没迁回主线）的条数。阶段上没有这个字段时按 0 处理。
+    function candidateCountOf(phase) {
+      return (phase?.possibilities ?? []).filter((item) => item?.status === 'candidate' || item?.status === undefined).length
     }
 
-    function inferredOpenCount(project) {
-      let count = 0
-      for (const phase of project.phases) for (const problem of inferredProblems(phase)) if (problem.status === 'open') count += 1
-      return count
+    // 0.6.0 R18：从某个阶段分出去的分支（主线不算）。
+    function forksOf(project) {
+      return (project?.branches ?? []).filter((branch) => branch.id !== 'main')
+    }
+
+    // 0.6.0 R21：所有计数都以「一条分支」为边界。0.5.x 这里遍历 project.phases 全项目，
+    // 于是另一条分支的未解决问题会出现在当前分支的角标上（验收 F：两边计数各自独立）。
+    // 口径：只算这条分支自己的阶段（main 分支就是全部主线阶段）；主线前缀阶段属于主线。
+    function branchPhasesOf(project, branchId) {
+      const id = typeof branchId === 'string' && branchId !== '' ? branchId : (project?.activeBranchId ?? 'main')
+      return (project?.phases ?? []).filter((phase) => (phase.branchId ?? 'main') === id && (phase.deletedAt === undefined || phase.deletedAt === null))
+    }
+
+    function branchCounts(project, branchId) {
+      const id = typeof branchId === 'string' && branchId !== '' ? branchId : (project?.activeBranchId ?? 'main')
+      // 服务端已经把每条分支的计数算好了（journal-store.branchStats），优先用它的口径；
+      // 命中不到（旧宿主/刚改完还没刷新）才在前端按同一规则现算。
+      const served = project?.branchStats?.[id]
+      if (served !== undefined && served !== null) return served
+      let open = 0
+      let openInferred = 0
+      let nextSteps = 0
+      let candidates = 0
+      for (const phase of branchPhasesOf(project, id)) {
+        for (const problem of (phase.problems ?? [])) {
+          if (problem.status !== 'open') continue
+          open += 1
+          if (confidenceOf(problem) === 'inferred') openInferred += 1
+        }
+        if (Array.isArray(phase.nextSteps)) nextSteps += phase.nextSteps.length
+        candidates += candidateCountOf(phase)
+      }
+      return { branchId: id, open: open - openInferred, openAll: open, openInferred, nextSteps, candidates }
+    }
+
+    function problemOpenCount(project, branchId) {
+      return branchCounts(project, branchId).open
+    }
+
+    function inferredOpenCount(project, branchId) {
+      return branchCounts(project, branchId).openInferred
     }
 
     // J-02（t28）：头部直接点名待汇总会话（标题优先、无标题用 sessionId 末 8 位），超过 3 个折叠。
@@ -853,10 +1194,11 @@ window.__ModuleLoader__.load({
       const data = store.data
       // J-01（t28）：未解决统一读服务端同一字段 `evidence.problems.open`（evidenced 口径），
       // 推测读 `openInferred`；服务端没给（旧宿主）才回落到本地同口径计算。
-      const evidenceProblems = data?.evidence?.problems
-      const open = Number.isFinite(evidenceProblems?.open) ? evidenceProblems.open : (data?.projects ?? []).reduce((total, project) => total + problemOpenCount(project), 0)
-      const inferred = Number.isFinite(evidenceProblems?.openInferred) ? evidenceProblems.openInferred : (data?.projects ?? []).reduce((total, project) => total + inferredOpenCount(project), 0)
-      const nextTotal = (data?.projects ?? []).reduce((total, project) => total + nextCount(project), 0)
+      // 0.6.0 R21：入口角标按「每个项目当前分支」求和，不再读全局 evidence（那是跨分支总数，
+      // 会把另一条分支的问题算到当前这条线头上）。
+      const open = (data?.projects ?? []).reduce((total, project) => total + problemOpenCount(project), 0)
+      const inferred = (data?.projects ?? []).reduce((total, project) => total + inferredOpenCount(project), 0)
+      const nextTotal = (data?.projects ?? []).reduce((total, project) => total + branchCounts(project).nextSteps, 0)
       const running = data?.backfill?.state === 'running'
       const inferredNote = inferred > 0 ? `（另有推测 ${inferred} 条，无原话，不计入未解决）` : ''
       return h(
@@ -949,9 +1291,11 @@ window.__ModuleLoader__.load({
       if (meta === null || meta === undefined) return ''
       const who = AUTHOR_TEXT[meta.by] ?? '未知'
       const name = meta.by === 'model' && typeof meta.model === 'string' && meta.model !== '' ? `${who}（${meta.model}）` : who
-      const when = typeof meta.at === 'string' && meta.at !== '' ? new Date(meta.at).toLocaleString('zh-CN') : '时间未知'
+      // 0.6.0 R17：number 型的 at 也要能显示；真没有才说「时间未知」。
+      const whenText = timeText(meta.at)
+      const when = whenText === '' ? '时间未知' : whenText
       const inferred = meta.inferred === true ? ' · 旧数据推断' : ''
-      const restored = typeof meta.restoredFrom === 'string' && meta.restoredFrom !== '' ? ` · 回到 ${new Date(meta.restoredFrom).toLocaleString('zh-CN')} 那一版` : ''
+      const restored = typeof meta.restoredFrom === 'string' && meta.restoredFrom !== '' ? ` · 回到 ${timeText(meta.restoredFrom)} 那一版` : ''
       return `作者：${name} · ${when}${restored}${inferred}`
     }
 
@@ -1565,7 +1909,9 @@ window.__ModuleLoader__.load({
                 try {
                   await item.run()
                 } catch (error) {
-                  setState({ error: String(error?.message ?? error) })
+                  // 0.6.0 第三轮返工：确认框里的失败也要说清原因（例如 409 分支不一致 / 已编辑过），
+                  // 原来只显示 error.message，用户看不到 detail。
+                  setState({ error: describeError(error) })
                 } finally {
                   setBusy(false)
                   // run() 里可能又弹了下一步确认（如「删分支」的两步确认）：只有当前确认仍是这一条时才关闭。
@@ -1664,12 +2010,14 @@ window.__ModuleLoader__.load({
       const [busy, setBusy] = useState(false)
       const [title, setTitle] = useState('')
       const [summary, setSummary] = useState('')
+      // 0.6.0 R23：新建阶段有两种模式，缺省「只记录」——不猜用户想让模型改后续。
+      const [impact, setImpact] = useState('record_only')
       if (item === null || item.projectId !== project.id) return null
       const submit = async () => {
         setBusy(true)
         try {
-          await api('/api/phase/create', { projectId: project.id, branchId: item.branchId, title, summary })
-          setState({ phaseDraft: null, notice: '已新建阶段' })
+          await api('/api/phase/create', { projectId: project.id, branchId: item.branchId, title, summary, impact })
+          setState({ phaseDraft: null, notice: impact === 'affect_future' ? '已新建阶段（影响后续）' : '已新建阶段（仅记录）' })
           await refresh()
         } catch (error) {
           setState({ error: String(error?.message ?? error) })
@@ -1689,6 +2037,16 @@ window.__ModuleLoader__.load({
           h('input', { className: 'pj-input', value: title, onChange: (event) => setTitle(event.target.value) }),
           h('div', { className: 'pj-label' }, '这个阶段做了什么（可留空）'),
           h('textarea', { className: 'pj-area', value: summary, onChange: (event) => setSummary(event.target.value) }),
+          h('div', { className: 'pj-label' }, '这个阶段要不要影响后续'),
+          h(
+            'div',
+            { className: 'pj-radio-row', role: 'radiogroup', 'aria-label': '新建阶段的影响范围' },
+            h('label', { className: `pj-radio ${impact === 'record_only' ? 'on' : ''}` }, h('input', { type: 'radio', name: 'pj-impact', checked: impact === 'record_only', onChange: act('impact-pick', () => setImpact('record_only')) }), h('span', {}, '只记录（默认）')),
+            h('label', { className: `pj-radio ${impact === 'affect_future' ? 'on' : ''}` }, h('input', { type: 'radio', name: 'pj-impact', checked: impact === 'affect_future', onChange: act('impact-pick', () => setImpact('affect_future')) }), h('span', {}, '影响后续')),
+          ),
+          h('div', { className: 'pj-note' }, impact === 'affect_future'
+            ? '会进后续归纳和开分支时的上下文，模型把它当「用户意图」而不是既成事实；想让它真正改动当前会话，还要在阶段详情里点「同时告知当前会话」。'
+            : '只留在时间线、导出和分支种子里，不进模型的归纳上下文——适合先记一笔、暂时不想让模型据此改后面阶段的场合。'),
           h(
             'div',
             { className: 'pj-row' },
@@ -2001,6 +2359,8 @@ window.__ModuleLoader__.load({
         active: chain.filter((item) => item.status === 'active').length,
         done: chain.filter((item) => item.status === 'done').length,
       }
+      // 同一批时间戳：只用当前分支的统计（服务端 branchStats 已算好；旧宿主拿不到就是 0）。
+      const duplicateStarts = selected?.branchStats?.[branchId]?.duplicateStarts ?? 0
       const banners = []
       if (store.error !== null && store.error !== undefined) banners.push({ kind: 'error', text: String(store.error) })
       if (data?.journalError) banners.push({ kind: 'error', text: `进展数据文件读取失败，原文件已另存为 ${data.journalError.file}；可在「设置 → 从备份恢复」里恢复。` })
@@ -2079,8 +2439,10 @@ window.__ModuleLoader__.load({
               selected === null ? null : (selected.branches ?? [{ id: 'main', title: '主线' }]).map((item) =>
                 h('button', {
                   key: item.id,
-                  className: `pj-top-tab ${item.id === branchId ? 'on' : ''}`,
+                  className: `pj-top-tab branch ${item.id === branchId ? 'on' : ''}`,
                   type: 'button',
+                  'aria-pressed': item.id === branchId,
+                  title: item.id === 'main' ? '主线（唯一一条能同时看到全部分支的主线）' : `分支：${item.title}${item.fromSeq ? `，从阶段 ${item.fromSeq} 分叉` : ''}`,
                   onClick: act('branch-pick', () => setState({ branchOf: { ...store.branchOf, [selected.id]: item.id }, selectedPhaseId: null })),
                 }, item.title),
               ),
@@ -2125,8 +2487,21 @@ window.__ModuleLoader__.load({
               },
                 h('div', { className: 'pj-rail-t' }, project.title, project.locked === true ? h('span', { className: 'pj-chip', style: { marginLeft: 5 } }, '待归属') : null),
                 h('div', { className: 'pj-rail-m' },
-                  h('span', null, `${(project.phases ?? []).filter((item) => !item.deletedAt).length} 阶段`),
-                  problemOpenCount(project) > 0 ? h('span', { className: 'pj-rail-warn' }, `● ${problemOpenCount(project)} 未解决`) : null,
+                  // 0.6.0 返工 R-2：这里的计数必须跟「这条项目当前选中的分支」走。
+                  // 上一版调 branchCounts(project) 不带 branchId，落到 activeBranchId，
+                  // 于是把顶栏切到分支后中栏显示 6 个节点、左栏仍写主线那 3 个阶段。
+                  (() => {
+                    // 阶段数按「中栏实际显示的节点数」算（= 主线只读前缀 + 本分支自有阶段）。
+                    // 只数自有阶段会让人以为切到分支后多了几个阶段对不上，验收要求两处数字一致。
+                    const railBranch = branchSelected(project)
+                    const railChain = projectChain(project, railBranch)
+                    const railTotal = railChain.chain.length
+                    const railOpen = problemOpenCount(project, railBranch)
+                    return [
+                      h('span', { key: 'n', title: '当前分支在时间线上显示的全部节点（主线前缀 + 本分支）· 未解决按当前分支统计（0.6.0 R21/R-2）' }, `${railTotal} 阶段`),
+                      railOpen > 0 ? h('span', { key: 'w', className: 'pj-rail-warn' }, `● ${railOpen} 未解决`) : null,
+                    ]
+                  })(),
                 ),
                 move !== null && move !== undefined && project.id !== selected?.id
                   ? h('span', {
@@ -2152,35 +2527,73 @@ window.__ModuleLoader__.load({
                   h('button', { className: `pj-chip pj-filter ${store.tlOnlyOpen === true ? 'on' : ''}`, type: 'button', 'aria-pressed': store.tlOnlyOpen === true, onClick: act('tl-open-only', () => setState({ tlOnlyOpen: store.tlOnlyOpen !== true })) }, '只看未解决'),
                 ),
                 branchId !== 'main' ? h('div', { className: 'pj-tl-fold' }, h('span', null, `主线已走过 ${Math.max(0, (branch.fromSeq ?? 1) - 1)} 段 · 只读`), h('i')) : null,
+                // 0.6.0 R17：时间口径必须写在面板上，否则「时间未知」看起来像 bug 而不是结论。
+                h('div', { className: 'pj-tl-legend' },
+                  h('span', null, '时间口径：'),
+                  h('span', { className: 'pj-tl-src' }, '会话事件'),
+                  h('span', null, '= 从会话记录读到'),
+                  h('span', { className: 'pj-tl-src' }, '已存'),
+                  h('span', null, '= 阶段自带'),
+                  h('span', { className: 'pj-tl-src' }, '缺失'),
+                  h('span', null, '= 确实没有，可按阶段补'),
+                  // 设计 §6.1：同值时只提示「同一批时间戳」，不声称谁先谁后。
+                  duplicateStarts > 1 ? h('span', { className: 'pj-tl-samebatch', title: `${duplicateStarts} 个阶段共用同一个开始时间（早期批量写入留下的），不代表先后顺序` }, `· 同一批时间戳（最多 ${duplicateStarts} 个阶段共用）`) : null,
+                ),
                 visibleChain.length === 0
                   ? h('div', { className: 'pj-empty2', style: { paddingLeft: 24 } }, query !== '' || tlFilter !== 'all' || store.tlOnlyOpen === true ? '当前筛选下没有阶段' : '这个分支还没有阶段：会话结束后会自动归纳，或点右上「新建阶段」手动记一条。')
-                  : visibleChain.map((item, index) => h('div', {
+                  : visibleChain.map((item, index) => {
+                    const time = phaseTimeParts(item)
+                    const openProblems = evidencedProblems(item).filter((problem) => problem.status === 'open').length
+                    const candidateCount = candidateCountOf(item)
+                    const forkedHere = forksOf(selected).filter((branch) => branch.fromPhaseId === item.id).length
+                    // R18：一个节点能同时是「有问题」和「从这分过叉」，所以状态类叠加而不是互斥，
+                    // 这样扫一眼中栏就能看出「要不要在这里加问题 / 改分支」。
+                    const nodeClass = ['pj-tl-node', item.status, item.prefix === true ? 'prefix' : '', openProblems > 0 ? 'has-problem' : '', candidateCount > 0 ? 'has-pos' : '', forkedHere > 0 ? 'forked' : '', item.id === phase?.id ? 'on' : ''].filter((part) => part !== '').join(' ')
+                    const stateText = item.status === 'done' ? '已完成' : item.status === 'active' ? '进行中' : '计划中'
+                    return h('div', {
                       key: `${item.prefix ? 'p' : 'b'}-${item.id}`,
-                      className: `pj-tl-node ${item.status} ${item.id === phase?.id ? 'on' : ''}`,
+                      className: nodeClass,
+                      role: 'button',
+                      tabIndex: 0,
+                      'aria-current': item.id === phase?.id ? 'true' : undefined,
+                      'aria-label': `阶段 ${index + 1}：${item.title}，${stateText}${openProblems > 0 ? `，${openProblems} 个未解决问题` : ''}${candidateCount > 0 ? `，${candidateCount} 条可能性` : ''}${forkedHere > 0 ? `，从这里分叉 ${forkedHere} 条` : ''}，开始 ${time.startText}，结束 ${time.endText}`,
                       onClick: act('phase-select', () => setPhase(item.id)),
+                      onKeyDown: (event) => {
+                        if (event.key !== 'Enter' && event.key !== ' ') return
+                        event.preventDefault()
+                        beacon('phase-select-key')
+                        setPhase(item.id)
+                      },
                     },
                       h('span', { className: 'pj-tl-knob' }),
                       h('div', { className: 'pj-tl-card' },
                         h('div', { className: 'pj-tl-h' },
                           h('span', { className: 'pj-tl-idx' }, String(index + 1).padStart(2, '0')),
                           h('span', { className: 'pj-tl-title' }, item.title),
-                          h('span', { className: `pj-chip ${item.status}` }, item.status === 'done' ? '已完成' : item.status === 'active' ? '进行中' : '计划中'),
+                          h('span', { className: `pj-chip ${item.status}` }, stateText),
                           item.redoOf ? h('span', { className: 'pj-chip redo' }, '↺') : null,
                           item.prefix ? h('span', { className: 'pj-chip' }, '主线') : null,
-                          h('span', { className: 'pj-spacer', style: { flex: 1 } }),
-                          h('span', { className: 'pj-chip' }, timeText(item.startedAt)),
                         ),
-                        h('div', { className: 'pj-tl-sum' }, item.summary ?? '（还没有总结）'),
+                        // 0.6.0 R17：开始/结束两行都给结论，缺时间写明缺什么、来源是什么。
+                        h('div', { className: 'pj-tl-time' },
+                          h('span', { className: `pj-tl-t ${time.startMissing ? 'miss' : ''}` }, `开始 ${time.startText}`),
+                          h('span', { className: 'pj-tl-src' }, time.startSource),
+                          h('span', { className: 'pj-tl-sep' }, '·'),
+                          h('span', { className: `pj-tl-t ${time.endMissing ? 'miss' : ''}` }, `结束 ${time.endText}`),
+                          h('span', { className: 'pj-tl-src' }, time.endSource),
+                        ),
+                        h('div', { className: 'pj-tl-sum' }, item.summary ? renderRichText(item.summary, { project: selected }) : '（还没有总结）'),
                         h('div', { className: 'pj-tl-badges' },
-                          evidencedProblems(item).filter((problem) => problem.status === 'open').length > 0
-                            ? h('span', { className: 'pj-tl-badge warn' }, `${evidencedProblems(item).filter((problem) => problem.status === 'open').length} 未解决`)
-                            : null,
+                          openProblems > 0 ? h('span', { className: 'pj-tl-badge warn' }, `${openProblems} 未解决`) : null,
+                          candidateCount > 0 ? h('span', { className: 'pj-tl-badge pos' }, `${candidateCount} 可能性`) : null,
+                          forkedHere > 0 ? h('span', { className: 'pj-tl-badge fork' }, `分叉 ${forkedHere}`) : null,
                           (item.nextSteps ?? []).length > 0 ? h('span', { className: 'pj-tl-badge' }, `${item.nextSteps.length} 下一步`) : null,
                           (item.artifacts ?? []).length > 0 ? h('span', { className: 'pj-tl-badge' }, `${item.artifacts.length} 产物`) : null,
                           (item.sessions ?? []).length > 0 ? h('span', { className: 'pj-tl-badge' }, `${item.sessions.length} 会话`) : null,
                         ),
                       ),
-                    )),
+                    )
+                  }),
               ),
             ),
             h(Inspector, { project: selected, data, phase, branch, panePage, insTab, chain }),
@@ -2275,13 +2688,16 @@ window.__ModuleLoader__.load({
       const evidenced = evidencedProblems(phase)
       const inferred = inferredProblems(phase)
       const nexts = Array.isArray(phase.nextSteps) ? phase.nextSteps : []
+      const possibilities = Array.isArray(phase.possibilities) ? phase.possibilities : []
       const tabs = [
         ['detail', '详情'],
         ['problems', `问题 ${evidenced.length}`],
         ['next', `下一步 ${nexts.length}`],
         ['artifacts', `产物 ${artifacts.length}`],
+        ['possibilities', `可能性 ${possibilities.length}`],
         ['sessions', `会话 ${phase.sessions.length}`],
         ['revisions', '修订'],
+        ['ask', '问一问'],
       ]
       const remove = () => askConfirm(`把阶段「${phase.title}」移入回收站，并裁剪它的真实上下文？已登记的产物会移出项目目录，相关会话从项目列表隐藏且不再自动归纳；会话日志本身不删，可在回收站恢复。`, async () => {
         await api('/api/phase', { projectId: project.id, phaseId: phase.id, action: 'delete' })
@@ -2290,26 +2706,187 @@ window.__ModuleLoader__.load({
       })
       let body = null
       if (insTab === 'detail') {
+        const detailTime = phaseTimeParts(phase)
+        const canBackfill = detailTime.startMissing || detailTime.endMissing
         body = h('div', null,
           h('div', { className: 'pj-kv' },
-            h('span', null, timeText(phase.startedAt) || '—'),
-            h('span', null, `· 作者 ${phase.manual === true ? '你' : '模型'}`),
+            h('span', null, `开始 ${detailTime.startText}`),
+            h('span', { className: 'pj-tl-src' }, detailTime.startSource),
+            h('span', null, `· 结束 ${detailTime.endText}`),
+            h('span', { className: 'pj-tl-src' }, detailTime.endSource),
             h('span', null, `· ${branch.title}`),
             phase.revisionCount > 0 ? h('span', null, `· 手改 ${phase.revisionCount}`) : null,
+            // 0.6.0 R23：手动阶段要能一眼看出它到底影响不影响后续。
+            phase.manual === true
+              ? (phase.impact === 'affect_future'
+                ? h('span', { className: `pj-chip impact-${phase.fusion === null || phase.fusion === undefined ? 'future' : 'fused'}`, title: phase.fusion === null || phase.fusion === undefined ? '会进后续归纳与开分支上下文，还没被模型融合' : '模型已经把它融合进后续理解' }, phase.fusion === null || phase.fusion === undefined ? '影响后续·待融合' : '影响后续·已融合')
+                : h('span', { className: 'pj-chip impact-record', title: '只留在时间线/导出/分支种子里，不进模型上下文' }, '仅记录'))
+              : null,
           ),
+          // 时间缺失不是终点：给出「按会话补齐」的入口（默认只预览，确认才写）。
+          canBackfill && readOnly !== true
+            ? h('div', { style: { marginBottom: 9 } },
+                h('button', {
+                  className: 'pj-btn',
+                  type: 'button',
+                  onClick: act('phase-backfill-preview', async () => {
+                    const preview = await api('/api/phase/backfill-time', { projectId: project.id, phaseId: phase.id })
+                    const lines = (preview.candidates ?? []).map((item) => `${item.field === 'startedAt' ? '开始' : '结束'} → ${new Date(item.value).toLocaleString('zh-CN')}（${timeSourceText(item.source)}）`)
+                    if (lines.length === 0) setState({ notice: `这一阶段补不了时间：${preview.reason ?? '没有可用来源'}` })
+                    else askConfirm(`将按会话记录补齐阶段「${phase.title}」的时间：\n${lines.join('\n')}\n\n写入前会自动备份 journal。是否继续？`, async () => {
+                      const done = await api('/api/phase/backfill-time', { projectId: project.id, phaseId: phase.id, confirm: 1 })
+                      setState({ notice: done.written > 0 ? `已补齐 ${done.written} 个时间字段（备份 ${done.backup}）` : `没有写入：${done.reason ?? '没有可用来源'}` })
+                      await refresh({ force: true })
+                    })
+                  }),
+                }, '按会话补齐时间'))
+            : null,
           h(SummaryMetaLine, { phase }),
           h('div', { className: 'pj-sec' },
             h('div', { className: 'pj-sec-h' }, '阶段总结'),
-            phase.summary ? h('div', { className: 'pj-p', style: { whiteSpace: 'pre-wrap', color: 'var(--pj-text-secondary)' } }, phase.summary) : h('div', { className: 'pj-empty2' }, '还没有总结'),
+            phase.summary ? h('div', { className: 'pj-p', style: { whiteSpace: 'pre-wrap', color: 'var(--pj-text-secondary)' } }, renderRichText(phase.summary, { project })) : h('div', { className: 'pj-empty2' }, '还没有总结'),
           ),
           evidenced.length > 0
-            ? h('div', { className: 'pj-sec' }, h('div', { className: 'pj-sec-h' }, '问题'), uslice(evidenced, 3).map((problem) => h('div', { className: `pj-item`, key: problem.id }, h('div', { className: 'pj-item-t' }, problem.statement), problem.resolution ? h('div', { className: 'pj-item-s' }, `处理：${problem.resolution}`) : null)))
+            ? h('div', { className: 'pj-sec' }, h('div', { className: 'pj-sec-h' }, '问题'), uslice(evidenced, 3).map((problem) => h('div', { className: `pj-item`, key: problem.id }, h('div', { className: 'pj-item-t' }, renderRichText(problem.statement, { project })), problem.resolution ? h('div', { className: 'pj-item-s' }, '处理：', renderRichText(problem.resolution, { project })) : null)))
+            : null,
+          phase.manual === true && phase.impact === 'affect_future' && phase.fusion !== null && phase.fusion !== undefined
+            ? h('div', { className: 'pj-sec' },
+                h('div', { className: 'pj-sec-h' }, '模型对这条意图的理解'),
+                phase.fusion.summary ? h('div', { className: 'pj-p', style: { whiteSpace: 'pre-wrap', color: 'var(--pj-text-secondary)' } }, renderRichText(phase.fusion.summary, { project })) : null,
+                Array.isArray(phase.fusion.scope) && phase.fusion.scope.length > 0 ? h('div', { className: 'pj-item-s' }, '影响范围：', phase.fusion.scope.join('；')) : null,
+                Array.isArray(phase.fusion.pending) && phase.fusion.pending.length > 0 ? h('div', { className: 'pj-item-s' }, '待确认：', phase.fusion.pending.join('；')) : null,
+              )
             : null,
           readOnly ? null : h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap' } },
             h('button', { className: 'pj-btn', type: 'button', onClick: act('phase-edit-open', () => setState({ editingPhaseId: phase.id, editingPhaseProjectId: project.id })) }, '改阶段'),
             h('button', { className: 'pj-btn', type: 'button', onClick: act('fork-open', () => { void startForkOf(project, phase) }) }, '从这开分支'),
+            // 0.6.0 R23：这是唯一会真正影响当前会话的动作，每次都重新确认，不记忆、不批量。
+            phase.manual === true && phase.impact === 'affect_future'
+              ? h('button', {
+                  className: 'pj-btn',
+                  type: 'button',
+                  title: '会往当前会话追加一条指令，可能影响 agent 接下来的行为',
+                  onClick: act('phase-steer-ask', async () => {
+                    // 0.6.0 第三轮返工 R-10d：确认框里的预览必须和服务端真正要发的那段一致。
+                    // 上一版是客户端拿 phase.summary 拼的，而服务端下发的是 steerTextFor() 的
+                    // fusion 版本（摘要+影响范围+待确认+已融合标记），于是「看到的」和「发出的」
+                    // 是两段不同的字——用户等于闭着眼睛确认。现在先向服务端要一次待发文本
+                    // （不带 confirm=1，服务端只回 confirmRequired + text，不会发送）。
+                    let preview = ''
+                    try {
+                      const draft = await api('/api/session-steer', { projectId: project.id, phaseId: phase.id })
+                      preview = typeof draft?.text === 'string' ? draft.text : ''
+                    } catch (error) {
+                      setState({ error: `没能取到要发送的内容：${uslice(describeError(error), 200)}` })
+                      return
+                    }
+                    if (preview === '') {
+                      setState({ error: '服务端没有给出待发送内容，已中止（没有发送任何东西）' })
+                      return
+                    }
+                    askConfirm(`将把下面这段追加到当前会话，可能影响 agent 接下来的行为，是否继续？
+
+${preview}`, async () => {
+                      const result = await api('/api/session-steer', { projectId: project.id, phaseId: phase.id, confirm: 1 })
+                      setState({ notice: result.ok === true ? `已告知当前会话（${result.sessionId}）` : `没有发送：${result.detail ?? result.error ?? '未知原因'}` })
+                      await refresh({ force: true })
+                    })
+                  }),
+                }, phase.steer === null || phase.steer === undefined ? '同时告知当前会话' : '再次告知当前会话')
+              : null,
             h('button', { className: 'pj-btn ghost', type: 'button', onClick: act('phase-delete-confirm', remove) }, '删除阶段'),
           ),
+        )
+      }
+      if (insTab === 'possibilities') {
+        // 0.6.0 R20：候选只在这里流转；「迁回主线」默认只落草稿，二次确认才真的写。
+        const candidates = possibilities.filter((item) => item.status !== 'accepted' && item.status !== 'dismissed')
+        const accepted = possibilities.filter((item) => item.status === 'accepted')
+        const confirmId = store.possibilityConfirmId
+        const runAccept = async (item, target) => {
+          try {
+            const result = await api('/api/possibility/accept', { projectId: project.id, phaseId: phase.id, possibilityId: item.id, target, confirm: 1 })
+            setState({ possibilityConfirmId: null, notice: result.noop === true ? '这条已经迁回过了' : `已迁回主线：${target === 'summary' ? '阶段总结' : target === 'problem' ? '问题列表' : '下一步'}` })
+            await refresh({ force: true })
+          } catch (error) {
+            setState({ error: `迁回失败：${String(error?.message ?? error)}` })
+          }
+        }
+        body = h('div', null,
+          h('div', { className: 'pj-note' }, '「可能性」是模型归纳时认为可能漏记、但不确定要不要写进主线的内容。它不算问题、不计入未解决；确认有用再迁回。'),
+          // 0.6.0 返工 R-5：归档是**有界**的，界面上不能让人以为「归档 = 原文永久都在」。
+          h('div', { className: 'pj-note' }, '每个阶段最多留 20 条候选；超出时只把最旧的候选移进归档，且归档每阶段只保留最近 20 条（再早的会被丢弃，不是无损保存）。'),
+          candidates.length === 0 && accepted.length === 0 ? h('div', { className: 'pj-empty2' }, '这个阶段还没有候选') : null,
+          candidates.map((item) => h('div', { className: 'pj-item', key: item.id },
+            h('div', { className: 'pj-item-t' }, renderRichText(item.text, { project })),
+            h('div', { className: 'pj-item-s' }, `${item.source === 'user' ? '你补的' : '模型归纳'} · ${timeText(item.createdAt) || '时间未知'}`),
+            readOnly ? null : (confirmId === item.id
+              ? h('div', null,
+                  h('div', { className: 'pj-item-s' }, `要迁回成：${store.possibilityTarget === 'summary' ? '阶段总结（会覆盖现在的总结）' : store.possibilityTarget === 'problem' ? '一条未解决的问题' : '一条下一步'}`),
+                  h('div', { className: 'pj-phase-actions' },
+                    h('button', { className: 'pj-btn', type: 'button', onClick: act('possibility-target-summary', () => setState({ possibilityTarget: 'summary' })) }, '总结'),
+                    h('button', { className: 'pj-btn', type: 'button', onClick: act('possibility-target-problem', () => setState({ possibilityTarget: 'problem' })) }, '问题'),
+                    h('button', { className: 'pj-btn', type: 'button', onClick: act('possibility-target-next', () => setState({ possibilityTarget: 'nextStep' })) }, '下一步'),
+                  ),
+                  h('div', { className: 'pj-phase-actions' },
+                    h('button', { className: 'pj-btn primary', type: 'button', onClick: act('possibility-accept-confirm', () => runAccept(item, store.possibilityTarget)) }, '确认迁回'),
+                    h('button', { className: 'pj-btn ghost', type: 'button', onClick: act('possibility-accept-cancel', () => setState({ possibilityConfirmId: null })) }, '取消'),
+                  ),
+                )
+              : h('div', { className: 'pj-phase-actions' },
+                  h('button', { className: 'pj-btn ghost', type: 'button', onClick: act('possibility-accept-open', () => setState({ possibilityConfirmId: item.id })) }, '迁回主线'),
+                  h('button', { className: 'pj-btn ghost', type: 'button', onClick: act('possibility-dismiss', async () => { await api('/api/possibility/dismiss', { projectId: project.id, phaseId: phase.id, possibilityId: item.id }); await refresh({ force: true }) }) }, '忽略'),
+                )),
+          )),
+          readOnly ? null : h('div', null,
+            h('input', { className: 'pj-input', style: { width: '100%', marginTop: 6 }, placeholder: '自己补一条候选（≤500 字）', maxLength: 500, value: store.possibilityText, onChange: (event) => setState({ possibilityText: event.currentTarget.value }) }),
+            h('button', { className: 'pj-btn ghost', type: 'button', style: { marginTop: 6 }, onClick: act('possibility-add', async () => {
+              const text = String(store.possibilityText ?? '').trim()
+              if (text === '') return
+              // R-1：服务端超 500 字会 400（不再静默截断）；这里把错误原样显示出来，别让人以为存上了。
+              try {
+                await api('/api/possibility/add', { projectId: project.id, phaseId: phase.id, text })
+              } catch (error) {
+                setState({ error: error?.detail ?? String(error?.message ?? error) })
+                return
+              }
+              setState({ possibilityText: '' })
+              await refresh({ force: true })
+            }) }, '+ 补一条候选'),
+          ),
+          accepted.length > 0 ? h('div', { className: 'pj-sec' }, h('div', { className: 'pj-sec-h' }, '已迁回'), accepted.map((item) => h('div', { className: 'pj-item', key: item.id },
+            h('div', { className: 'pj-item-t' }, renderRichText(item.text, { project })),
+            h('div', { className: 'pj-item-s' }, `已迁到：${item.accept?.target === 'summary' ? '阶段总结' : item.accept?.target === 'problem' ? '问题' : '下一步'} · ${timeText(item.accept?.at) || '时间未知'}`),
+            h('button', { className: 'pj-btn ghost', type: 'button', onClick: act('possibility-undo', async () => { await api('/api/possibility/undo', { projectId: project.id, phaseId: phase.id, possibilityId: item.id }); await refresh({ force: true }) }) }, '撤销'),
+          ))) : null,
+        )
+      }
+      if (insTab === 'ask') {
+        // 0.6.0 R22：面板内一次性问答。答案只在这次渲染里存在，关面板即丢。
+        body = h('div', null,
+          h('div', { className: 'pj-note' }, '问这条分支的情况。问答是一次性的：不写进项目进展、不新建会话、不向主会话发消息，关掉面板就找不到这次问答了。回答是流式的，首块约 3 秒内到达。'),
+          h('textarea', {
+            className: 'pj-area',
+            placeholder: '例如：这条分支现在卡在哪？下一步先做什么？',
+            value: store.askQuestion,
+            style: { width: '100%', minHeight: 64 },
+            onChange: (event) => setState({ askQuestion: event.currentTarget.value }),
+          }),
+          h('div', { className: 'pj-phase-actions' },
+            h('button', {
+              className: 'pj-btn primary',
+              type: 'button',
+              disabled: store.askBusy === true,
+              onClick: act('ask-send', () => { void runAsk(project, branch.id) }),
+            }, store.askBusy === true ? '正在回答…' : '提问'),
+            store.askBusy === true ? h('button', { className: 'pj-btn ghost', type: 'button', onClick: act('ask-cancel', () => { abortAsk(); setState({ askError: '已取消，未记录' }) }) }, '取消') : null,
+            store.askAnswer !== '' || store.askError !== null ? h('button', { className: 'pj-btn ghost', type: 'button', onClick: act('ask-clear', () => setState({ askAnswer: '', askError: null })) }, '清空') : null,
+          ),
+          store.askError !== null ? h('div', { className: 'pj-note', role: 'status', 'aria-live': 'polite' }, store.askError) : null,
+          store.askAnswer !== '' ? h('div', { className: 'pj-sec' }, h('div', { className: 'pj-sec-h' }, '回答'), h('div', { className: 'pj-p', style: { whiteSpace: 'pre-wrap', color: 'var(--pj-text-secondary)' }, role: 'status', 'aria-live': 'polite' }, renderRichText(store.askAnswer, { project }))) : null,
+          // 0.6.0 返工 R-9：不能说「不计账」——宿主的 llm/stream 是唯一通道，cost-meter 在
+          // 全局 llm/stream 瀑布上记账且不认 purpose，插件绕不过去。如实标注。
+          h('div', { className: 'pj-note' }, '本次问答不写入项目进展、不新建会话、不向主会话发消息；但它会计入 DSH 用量总计（宿主唯一通道，插件无法绕过，不是免费调用）。'),
         )
       }
       if (insTab === 'problems') {
@@ -2318,9 +2895,9 @@ window.__ModuleLoader__.load({
             store.editingProblemId === problem.id
               ? h(ProblemForm, { project, phase, problem, done: () => setState({ editingProblemId: null }) })
               : h('div', null,
-                  h('div', { className: 'pj-item-t' }, problem.statement),
-                  problem.quote ? h('div', { className: 'pj-quote', style: { marginTop: 4 } }, `「${problem.quote}」`) : null,
-                  problem.resolution ? h('div', { className: 'pj-item-s' }, `处理：${problem.resolution}`) : null,
+                  h('div', { className: 'pj-item-t' }, renderRichText(problem.statement, { project })),
+                  problem.quote ? h('div', { className: 'pj-quote', style: { marginTop: 4 } }, '「', renderRichText(problem.quote, { project }), '」') : null,
+                  problem.resolution ? h('div', { className: 'pj-item-s' }, '处理：', renderRichText(problem.resolution, { project })) : null,
                   readOnly ? null : h('div', { className: 'pj-phase-actions' },
                     h('button', { className: 'pj-btn ghost', type: 'button', onClick: act('problem-edit-open', () => setState({ editingProblemId: problem.id })) }, '修正'),
                     h('button', { className: 'pj-btn ghost', type: 'button', onClick: act('problem-delete-confirm', () => askConfirm('删除这条问题记录？不可撤销。', async () => { await api('/api/problem', { projectId: project.id, phaseId: phase.id, problemId: problem.id, action: 'delete' }); await refresh({ force: true }) })) }, '删除'),
@@ -2335,7 +2912,7 @@ window.__ModuleLoader__.load({
       if (insTab === 'next') {
         body = h('div', null,
           nexts.length === 0 ? h('div', { className: 'pj-empty2' }, '还没有下一步') : nexts.map((step, index) => h('div', { className: 'pj-item', key: index, style: { display: 'flex', gap: 8, alignItems: 'flex-start' } },
-            h('span', { className: 'pj-item-t', style: { flex: 1 } }, `${index + 1}. ${step}`),
+            h('span', { className: 'pj-item-t', style: { flex: 1 } }, `${index + 1}. `, renderRichText(step, { project })),
             readOnly ? null : h('button', { className: 'pj-btn ghost', type: 'button', title: '移除', onClick: act('next-remove', async () => { const rest = nexts.filter((item, i) => i !== index); await api('/api/phase', { projectId: project.id, phaseId: phase.id, nextSteps: rest.join('|') }); await refresh({ force: true }) }) }, '×'),
           )),
           readOnly ? null : (store.stepDraft === phase.id
