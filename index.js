@@ -3387,8 +3387,6 @@ async function resolvePhaseSource(project, phase) {
           if (project === undefined) return json({ error: 'project-missing' }, 404)
           const phase = project.phases.find((item) => item.id === q.get('phaseId'))
           if (phase === undefined) return json({ error: 'phase-missing' }, 404)
-          // 这次请求是否写入了时间（手填或标 done 自动补）。写盘前要据此决定是否留还原点；
-          // 声明在这里是因为提交入口在下面的 else 分支里，备份却在 saveJournal 之前统一做。
           if (q.get('action') === 'restore') {
             if (phase.deletedAt !== undefined && phase.deletedAt !== null) {
               delete phase.deletedAt

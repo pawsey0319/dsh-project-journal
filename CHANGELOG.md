@@ -3,6 +3,15 @@
 本插件的所有重要变更记录在此。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.6.7] - 2026-12-02
+
+评审 t29 的 F9（low）：0.6.6 删掉 `wroteTime` 之后，`index.js` 里还留着一段解释「它为什么声明在这里」
+的注释，指向一个已经不存在的变量。删掉这段注释，行为不变。
+
+- 代码：删除 `index.js` 中那段悬空注释（无逻辑改动）。
+- 测试：**219/219** 通过，与 0.6.6 逐条一致。
+- `npm run check` 全绿（54 routes / act 97 / theme 232 / 36 files）。
+
 ## [0.6.6] - 2026-12-02
 
 评审 t28 的 F8（low，整洁项）：0.6.5 把备份前移之后，`wroteTime` 变量失去了唯一的读取点，
