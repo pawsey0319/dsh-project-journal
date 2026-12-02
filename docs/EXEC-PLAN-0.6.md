@@ -58,7 +58,7 @@
 - **目标**：不进入主会话、不写 journal/session 的独立真流式问答；成本按宿主真实计账并如实展示。
 - **改动**：`index.js:696-745` 的 ask streamed 分支改为读取 `stream=1` 并在 `askChunkStream` 内实现首字节≤3s、总时长≤30s闸门；`client.js:453` 改为请求 `/api/ask?...&stream=1` 并按 chunk 渲染。读取插件设置 provider/model，使用 `resolveModel` + `ctx.llm.stream`，不调用 `sessionController.prompt`。不得尝试绕过宿主 cost-meter；UI 文案为“不写 journal/session，但会计入 DSH 用量”。
 - **参考**：`docs/research/journal-0.6-facts.md:668-792`；取证 `dsh-cost-meter/lib/index.js:4104-4128`、`lib/billing-stream.js:40-95`、`/tmp/asar06/dsh-llm-index.js:2360-2371,2506-2510`；宿主仅 GET/HEAD，URL 总长约16KB。
-- **验证**：stub 返回3 chunks并断言请求含 `stream=1`、逐块顺序、首 chunk>3s中断、总时长>30s中断；`node --test test/ask*.test.js`; journal/session hash不变，cost-meter 日/月总计按宿主增加且 UI 无零成本误导；q超长返回414。
+- **验证**：stub 返回3 chunks并断言请求含 `stream=1`、逐块顺序、首 chunk>3s中断、总时长>30s中断；`node --test test/ask*.test.js`; journal/session hash不变，cost-meter 日/月总计按宿主增加、UI 已如实说明会计入 DSH 用量；q超长返回414。
 - **预期**：问题/回答不进 journal/session/beacons/diagnostics；真流式；成本不做不可行的绕过。
 - **失败处理**：provider 不可达显示未完成，不落盘；不改用 sessionController。
 

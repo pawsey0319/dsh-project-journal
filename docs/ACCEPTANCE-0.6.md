@@ -47,7 +47,7 @@ E20-3. open count/未解决角标夹具：possibility 不计入 `open` 或 `open
 G22-1. stub provider（来自插件 provider/model 设置）返回 3 个 text chunks；UI 请求 URL 必须含 `stream=1`，按到达顺序逐块渲染。通过指标：首字节时间≤3s；请求不创建 session、不调用 `sessionController.prompt`，journal/session 文件 hash 不变；`beacons/diagnostics` 不出现 q/答案；UI 显示“不写 journal/session，但会计入 DSH 用量”。
 G22-2. 首字节闸门：stub 延迟首 chunk 至 >3s。通过指标：流式请求在首字节超时后中断，显示结构化“未完成，未记录”，不继续渲染；journal/session 不变。
 G22-3. 总时长闸门：stub 持续输出超过 30s。通过指标：达到总时长上限后中断并显示结构化失败；journal/session 不变，取消后不追加文本。
-G22-4. 宿主记账降级取证（待用户确认）：调用前后读取 cost-meter 日/月总计或账本条目，确认该 llm.stream 被计入且 UI 未宣称零成本；不得以不存在新增 journal/session 记录推断“不计账”。
+G22-4. 宿主记账降级取证（待用户确认）：调用前后读取 cost-meter 日/月总计或账本条目，确认该 llm.stream 被计入、且 UI 已如实说明会计入 DSH 用量；不得以「没有新增 journal/session 记录」为由推断该次调用未进入宿主账本。
 G22-5. q 超过 4000 字或 URL 总长接近 16KB：返回 414/400 并提示缩短问题；不得截断成另一问题。
 
 ## H. R23 新建阶段模式（至少两项）
@@ -73,9 +73,10 @@ H23-4. fusion 缺失兼容：stub 删除 fusion 后，三处消费只允许回�
 - **PASS**：两条请求命令均退出 0；curl 响应头 `Cache-Control` 含 `no-transform`，且 curl 和 Node 均无 `Content-Encoding` 或值为 `identity`；Node 至少两次在不同时刻读取非空块，首块 ≤3000ms、读完 ≤30000ms；`cmp before.sha256 after.sha256` 返回 0，stub 的会话创建调用增量为 0，原 G22-1 的界面逐块渲染仍须通过。否则 **FAIL**。
 
 **R9d-1（记账口径一致）**
-- **命令**：`(cd plugins/dsh-project-journal || exit 1; p='不进账[本簿]|不写(入)?(成本)?账本|不记账|不计账|零成本|不(计入|纳入).*(用量|成本|账本)'; a=0; grep -nEi "$p" README.md MANUAL.md CHANGELOG.md || a=$?; b=1; if test -d docs; then b=0; grep -RnEi --include='*.md' "$p" docs || b=$?; fi; test "$a" -eq 1 && test "$b" -eq 1)`
+- **命令**：`(cd plugins/dsh-project-journal || exit 1; p='不进账[本簿]|不写(入)?(成本)?账本|不记账|不计账|零成本|不(计入|纳入).*(用量|成本|账本)'; a=0; grep -nEi "$p" README.md MANUAL.md CHANGELOG.md || a=$?; b=1; if test -d docs; then b=0; grep -RnEi --include='*.md' --exclude='ACCEPTANCE-0.6.md' "$p" docs || b=$?; fi; test "$a" -eq 1 && test "$b" -eq 1)`
 - **命令**：`(cd plugins/dsh-project-journal && node --test --test-reporter=tap > /tmp/journal-npm-test.log 2>&1 && awk '/^# pass [0-9]+$/{p=$3;n++} /^# fail [0-9]+$/{f=$3;m++} END{if(n!=1||m!=1||f!=0)exit 1;print p}' /tmp/journal-npm-test.log && grep -nE '[0-9]+/[0-9]+|[0-9]+[[:space:]]*(项|条|个).*(测试|通过)' CHANGELOG.md)`；从 grep 输出定位当前发布条目的全量测试数字。
 - **PASS**：扫描命令退出 0（无匹配、无读取错误）；当前发布条目明确写「会计入 DSH 用量总计」；测试命令退出 0、`# fail 0`、当前发布条目的全量通过数等于 `# pass`（写作 `N/N` 时两个数字都须相等）。缺数字、数字不符或任一检查不成立均为 **FAIL**。
+- **说明**：扫描范围排除本验收文档自身（`--exclude='ACCEPTANCE-0.6.md'`）。它必须引用这些禁止措辞才能把规则定义清楚，扫到自己属于假阳性；被判定的是面向用户的产品文档（README / MANUAL / CHANGELOG / 非验收类 docs）。
 
 **R10d-1（steer 预览与实发一致）**
 - **操作**：用隔离 fixture，令 `phase.summary` 与 `fusion` 含不同标记，并安装 spy 捕获服务端实际送入会话的 steer 文本。打开浏览器 Network，点击「同时告知当前会话」但不确认；从该次 `/x-journal/api/session-steer` 的预览响应（`dryRun=1` 或返回 `confirmRequired`）读取 `text`；从确认框中仅预览正文节点读取 `textContent`。
