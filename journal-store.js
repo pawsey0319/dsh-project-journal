@@ -85,7 +85,15 @@ let loadError = null
 export function normalizeTimestamp(value) {
   if (typeof value === 'number') return Number.isFinite(value) ? value : null
   if (typeof value === 'string' && value.trim() !== '') {
-    const parsed = Date.parse(value)
+    const text = value.trim()
+    // 纯数字字符串 = 毫秒时间戳（`Date.parse('1794562787060')` 是 NaN）。
+    // 接口文案一直写着「接受 ISO 时间或毫秒时间戳」，但实现只喂了 Date.parse，
+    // 于是数字形式被拒——文案比实现宽，属于我们自己没兑现的承诺。
+    if (/^-?\d+$/.test(text)) {
+      const numeric = Number(text)
+      return Number.isFinite(numeric) ? numeric : null
+    }
+    const parsed = Date.parse(text)
     return Number.isNaN(parsed) ? null : parsed
   }
   return null

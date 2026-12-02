@@ -3436,56 +3436,89 @@ async function resolvePhaseSource(project, phase) {
               startedAt: phase.startedAt ?? null,
               endedAt: phase.endedAt ?? null,
             }
+            // 先算好「改完之后是什么样」，全部校验通过再一次性写进活对象。
+            // 重要：这个分支直接改 `state` 里的阶段对象，中途 `return 400` 不会回滚内存，
+            // 被拒绝的值会留在内存里、等下一次成功写入时被一起持久化。真机上已经因此
+            // 污染过一个阶段的时间（拒绝之后来源变成 manual、值却是被拒的那组）。
+            // 所以所有校验都必须在任何赋值之前完成。
             const title = q.get('title')
-            if (title !== null && title.trim() !== '') phase.title = uslice(title.trim(), 40)
             const summary = q.get('summary')
-            if (summary !== null) phase.summary = uslice(summary.trim(), 900)
             const nextSteps = q.get('nextSteps')
-            if (nextSteps !== null) {
-              phase.nextSteps = nextSteps
+            const status = q.get('status')
+            const rawStarted = q.get('startedAt')
+            const rawEnded = q.get('endedAt')
+
+            const nextTitle = title !== null && title.trim() !== '' ? uslice(title.trim(), 40) : phase.title
+            const nextSummary = summary !== null ? uslice(summary.trim(), 900) : phase.summary
+            const nextStepsList = nextSteps !== null
+              ? nextSteps
                 .split('|')
                 .map((step) => uslice(step.trim(), 120))
                 .filter((step) => step !== '')
                 .slice(0, 6)
-            }
-            const status = q.get('status')
-            if (status === 'done' || status === 'active' || status === 'planned') {
-              phase.status = status
-              if (status === 'done' && phase.endedAt === null) phase.endedAt = new Date().toISOString()
-            }
+              : (Array.isArray(phase.nextSteps) ? [...phase.nextSteps] : [])
+            const nextStatus = (status === 'done' || status === 'active' || status === 'planned') ? status : phase.status
+
             // 0.6.1 R17g：倒挂的阶段没有可用的会话事件时，唯一的出路是让用户手填时间。
             // 之前 reason 会提示「请手动改时间」，但这条路根本不存在——提示兑现不了。
             // 现在接受 startedAt / endedAt（ISO 或毫秒），也接受空串表示「清空成时间未知」。
-            const rawStarted = q.get('startedAt')
-            const rawEnded = q.get('endedAt')
-            let timeTouched = false
+            let nextStartedAt = phase.startedAt ?? null
+            let nextEndedAt = phase.endedAt ?? null
             if (rawStarted !== null) {
-              const value = rawStarted.trim() === '' ? null : normalizeTimestamp(rawStarted.trim())
-              if (rawStarted.trim() !== '' && value === null) {
+              const trimmed = rawStarted.trim()
+              const value = trimmed === '' ? null : normalizeTimestamp(trimmed)
+              if (trimmed !== '' && value === null) {
                 return json({ error: 'bad-time', detail: 'startedAt 需要 ISO 时间或毫秒时间戳', field: 'startedAt' }, 400)
               }
-              phase.startedAt = value === null ? null : new Date(value).toISOString()
-              phase.timeMeta = { ...(typeof phase.timeMeta === 'object' && phase.timeMeta !== null ? phase.timeMeta : {}), startedSource: 'manual' }
-              timeTouched = true
+              nextStartedAt = value === null ? null : new Date(value).toISOString()
             }
             if (rawEnded !== null) {
-              const value = rawEnded.trim() === '' ? null : normalizeTimestamp(rawEnded.trim())
-              if (rawEnded.trim() !== '' && value === null) {
+              const trimmed = rawEnded.trim()
+              const value = trimmed === '' ? null : normalizeTimestamp(trimmed)
+              if (trimmed !== '' && value === null) {
                 return json({ error: 'bad-time', detail: 'endedAt 需要 ISO 时间或毫秒时间戳', field: 'endedAt' }, 400)
               }
-              phase.endedAt = value === null ? null : new Date(value).toISOString()
-              phase.timeMeta = { ...(typeof phase.timeMeta === 'object' && phase.timeMeta !== null ? phase.timeMeta : {}), endedSource: 'manual' }
-              timeTouched = true
+              nextEndedAt = value === null ? null : new Date(value).toISOString()
             }
-            if (timeTouched) {
-              // 手填的两个值之间也不许倒挂——这是写路径的最后一道门。
-              const startAt = normalizeTimestamp(phase.startedAt)
-              const endAt = normalizeTimestamp(phase.endedAt)
-              if (startAt !== null && endAt !== null && endAt < startAt) {
-                return json({ error: 'inverted-time', detail: '结束时间不能早于开始时间', startedAt: phase.startedAt, endedAt: phase.endedAt }, 400)
+            // 标 done 时若本来没有结束时间，自动补一个——但只在用户没显式提交结束时间时补。
+            if (nextStatus === 'done' && rawEnded === null && nextEndedAt === null) nextEndedAt = new Date().toISOString()
+
+            // 倒挂校验只在**用户这次提交了时间**时才做。历史数据里已经有 13 条倒挂阶段，
+            // 如果每次编辑都拿「提交后的样子」去校验，那些阶段连改标题都会被拒——
+            // 等于把最需要人工收拾的数据锁死。用户没碰时间，就不是这次编辑该管的事。
+            if (rawStarted !== null || rawEnded !== null) {
+              const startAt = normalizeTimestamp(nextStartedAt)
+              const endAt = normalizeTimestamp(nextEndedAt)
+              // allowInverted=1：维护口。历史数据本身就有倒挂，恢复/搬运那批数据时
+              // 必然要写回倒挂值——没有这个口子，连「把数据恢复原样」都做不到。
+              // 界面永远不会发这个参数，只有排障/恢复脚本会。
+              const allowInverted = q.get('allowInverted') === '1'
+              if (startAt !== null && endAt !== null && endAt < startAt && allowInverted !== true) {
+                return json({ error: 'inverted-time', detail: '结束时间不能早于开始时间（维护口可加 allowInverted=1 强制写入）', startedAt: nextStartedAt, endedAt: nextEndedAt }, 400)
               }
             }
-            phase.manual = true
+
+            // 校验全过，开始写。
+            phase.title = nextTitle
+            phase.summary = nextSummary
+            phase.nextSteps = nextStepsList
+            phase.status = nextStatus
+            phase.startedAt = nextStartedAt
+            phase.endedAt = nextEndedAt
+            if (rawStarted !== null || rawEnded !== null) {
+              phase.timeMeta = {
+                ...(typeof phase.timeMeta === 'object' && phase.timeMeta !== null ? phase.timeMeta : {}),
+                ...(rawStarted !== null ? { startedSource: 'manual' } : {}),
+                ...(rawEnded !== null ? { endedSource: 'manual' } : {}),
+              }
+            }
+            // 注意：这里**不能**无条件 `phase.manual = true`。
+            // `manual` 的语义是「这条阶段的内容由人定，自动总结别再覆盖它」，
+            // 而手填时间只改了时间字段——把整条阶段标成人工内容，等于顺手
+            // 冻结了它的标题/摘要/问题/下一步，用户只是想校正时间却失去了自动更新。
+            // `phaseTimeMeta` 已经按 timeMeta.startedSource==='manual' 单独报「手填」，
+            // 时间来源不需要借 `manual` 这个开关来表达。
+            //
             // 保留手改前的快照：只改「进展记录」，但改了什么要能追溯/回退，
             // 否则展示和真实上下文长期漂移就无从解释。
             const after = {
@@ -3502,12 +3535,66 @@ async function resolvePhaseSource(project, phase) {
               phase.revisions.push({ at: editedAt, by: 'user', before, after })
               if (phase.revisions.length > 20) phase.revisions = phase.revisions.slice(-20)
               // 作者元信息（v0.4.0）：内容真变了才记「人改」，没变（例如只点保存）不冒充一次编辑。
-              phase.summaryMeta = { v: 1, by: 'user', at: editedAt, model: null, provider: null, sessionId: null, seq: null, restoredFrom: null }
+              // 「内容」不含时间——只校正时间的编辑不该让摘要署名变成「人改」，
+              // 也不该顺手冻结后续的自动总结（那是 `manual` 的职责，见上）。
+              const contentChanged =
+                before.title !== after.title ||
+                before.summary !== after.summary ||
+                before.status !== after.status ||
+                JSON.stringify(before.nextSteps) !== JSON.stringify(after.nextSteps)
+              if (contentChanged) {
+                phase.manual = true
+                phase.summaryMeta = { v: 1, by: 'user', at: editedAt, model: null, provider: null, sessionId: null, seq: null, restoredFrom: null }
+              }
             }
           }
           project.updatedAt = new Date().toISOString()
           saveJournal(state)
           return json({ ok: true })
+        }
+        if (pathname.endsWith('/api/phase/repair-provenance')) {
+          // 维护口：撤销「被拒绝的写入污染内存」那个 bug 留下的来源标记。
+          // 那个 bug 会把只有时间被改过的阶段整条标成 manual + 摘要署名「人改」，
+          // 后果是自动总结从此不再更新它（manual 的语义就是「别覆盖我」）。
+          // 数据本身（标题/摘要/时间）是对的，错的只是「谁写的」这件事，
+          // 所以这里只清来源、不碰内容，且必须能证明内容确实没被人工改过。
+          const project = state.projects[q.get('projectId')]
+          if (project === undefined) return json({ error: 'project-missing' }, 404)
+          const phase = project.phases.find((item) => item.id === q.get('phaseId'))
+          if (phase === undefined) return json({ error: 'phase-missing' }, 404)
+          if (q.get('confirm') !== '1') {
+            return json({
+              error: 'confirm-required',
+              detail: '这会清掉这条阶段的「人工内容」标记，自动总结将重新覆盖它。加 confirm=1 执行。',
+              manual: phase.manual === true,
+              summaryMeta: phase.summaryMeta ?? null,
+              revisions: Array.isArray(phase.revisions) ? phase.revisions.length : 0,
+            }, 400)
+          }
+          // 安全闸：如果任何一条修订里内容字段真的变了，说明确实有人工编辑，不许清。
+          const contentEdited = (Array.isArray(phase.revisions) ? phase.revisions : []).some((rev) => {
+            const a = rev?.before ?? {}
+            const b = rev?.after ?? {}
+            return a.title !== b.title || a.summary !== b.summary || a.status !== b.status ||
+              JSON.stringify(a.nextSteps ?? []) !== JSON.stringify(b.nextSteps ?? [])
+          })
+          if (contentEdited) {
+            return json({ error: 'content-edited', detail: '这条阶段有真实的内容编辑记录，不能当成误标清掉。' }, 409)
+          }
+          const before = { manual: phase.manual ?? null, summaryMeta: phase.summaryMeta ?? null }
+          phase.manual = false
+          phase.summaryMeta = null
+          // 时间来源也回退成「无显式来源」——按值推断走 stored/missing，
+          // 而不是继续声称「人手填的」。
+          if (typeof phase.timeMeta === 'object' && phase.timeMeta !== null) {
+            delete phase.timeMeta.startedSource
+            delete phase.timeMeta.endedSource
+            if (Object.keys(phase.timeMeta).length === 0) phase.timeMeta = null
+          }
+          project.updatedAt = new Date().toISOString()
+          saveJournal(state)
+          backupJournal('repair-provenance')
+          return json({ ok: true, before, after: { manual: false, summaryMeta: null, timeMeta: phase.timeMeta ?? null } })
         }
         if (pathname.endsWith('/api/phase/rescan')) {
           // 重新扫描该阶段的产物：防止「产出了文件但当时没记进 artifacts」，删除时漏裁剪。

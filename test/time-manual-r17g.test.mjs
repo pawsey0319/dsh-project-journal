@@ -43,6 +43,9 @@ const journal = {
         { id: 'ph-two', seq: 1, title: '倒挂且多会话', summary: '', status: 'done', branchId: 'main', sessions: ['s1', 's2'], sourceSessionId: 's1', startedAt: BAD_START, endedAt: BAD_END, problems: [], nextSteps: [], artifacts: [] },
         { id: 'ph-one', seq: 2, title: '倒挂但会话里没事件', summary: '', status: 'done', branchId: 'main', sessions: ['s3'], sourceSessionId: 's3', startedAt: BAD_START, endedAt: BAD_END, problems: [], nextSteps: [], artifacts: [] },
         { id: 'ph-none', seq: 3, title: '倒挂且没有会话', summary: '', status: 'done', branchId: 'main', sessions: [], sourceSessionId: null, startedAt: BAD_START, endedAt: BAD_END, problems: [], nextSteps: [], artifacts: [] },
+        // 专用阶段：只给「毫秒时间戳」那条测试用。测试之间共用阶段会互相污染——
+        // 上一版就是这样让「只传一端」那条读到了别的测试写进去的值。
+        { id: 'ph-ms', seq: 4, title: '毫秒时间戳专用', summary: '', status: 'done', branchId: 'main', sessions: [], sourceSessionId: null, startedAt: null, endedAt: null, problems: [], nextSteps: [], artifacts: [] },
       ],
     },
   },
@@ -149,6 +152,104 @@ test('手填两端倒挂：服务端 400 inverted-time，且一个字节都不�
   assert.equal(readFileSync(join(DIR, 'journal.json'), 'utf8'), before, '被拒绝的写入不许落盘')
 })
 
+// 真机上发生过的数据损坏：编辑分支直接在 state 的活对象上改字段，中途 return 400 不回滚内存。
+// 于是「被拒绝」的值留在进程内，等下一次成功写入时一起持久化 —— 用户的阶段时间被改成了
+// 那组被拒绝的值，来源还标成 manual。落盘断言（上一条）抓不到这种，因为当时确实没写。
+test('被拒绝的写入不许污染内存：拿 /api/state 复核，值必须还是原来的', async () => {
+  const beforeState = await call('/api/state')
+  const beforePhase = beforeState.json.projects.find((item) => item.id === 'p1').phases.find((item) => item.id === 'ph-two')
+  const beforeStarted = beforePhase.timeMeta.startedAt
+  const beforeEnded = beforePhase.timeMeta.endedAt
+  const beforeStartedSource = beforePhase.timeMeta.startedSource
+
+  // 三种被拒：倒挂、开始时间非法、结束时间非法。
+  const rejected = [
+    '/api/phase?projectId=p1&phaseId=ph-two&startedAt=2026-03-10T00:00:00.000Z&endedAt=2026-03-01T00:00:00.000Z',
+    '/api/phase?projectId=p1&phaseId=ph-two&startedAt=notatime',
+    '/api/phase?projectId=p1&phaseId=ph-two&endedAt=notatime',
+  ]
+  for (const path of rejected) {
+    const res = await call(path)
+    assert.equal(res.status, 400, `${path} 应该被拒绝：${res.text}`)
+  }
+
+  const afterState = await call('/api/state')
+  const afterPhase = afterState.json.projects.find((item) => item.id === 'p1').phases.find((item) => item.id === 'ph-two')
+  assert.equal(afterPhase.timeMeta.startedAt, beforeStarted, '被拒绝的开始时间不许留在内存里')
+  assert.equal(afterPhase.timeMeta.endedAt, beforeEnded, '被拒绝的结束时间不许留在内存里')
+  assert.equal(afterPhase.timeMeta.startedSource, beforeStartedSource, '被拒绝的写入不许改来源标签')
+})
+
+test('被拒绝之后再成功写一次，落盘的只能有这次的值（污染会被一起持久化）', async () => {
+  // 先故意被拒一次，把「污染」的诱因制造出来。
+  const bad = await call('/api/phase?projectId=p1&phaseId=ph-two&startedAt=2026-03-10T00:00:00.000Z&endedAt=2026-03-01T00:00:00.000Z')
+  assert.equal(bad.status, 400)
+  // 再成功写一个无关字段（只改标题）：如果内存被污染，结束时间会跟着标题一起落盘。
+  const ok = await call('/api/phase?projectId=p1&phaseId=ph-two&title=改名验证污染')
+  assert.equal(ok.status, 200, ok.text)
+  const phase = phaseOf('ph-two')
+  assert.equal(phase.endedAt, BAD_END, '被拒绝的结束时间不许搭着下一次成功写入落盘')
+  assert.equal(phase.title, '改名验证污染')
+})
+
+// 接口文案一直写着「接受 ISO 时间或毫秒时间戳」，但实现只把字符串喂给 Date.parse，
+// 而 Date.parse('1794562787060') 是 NaN —— 数字形式被拒。文案比实现宽就是没兑现承诺，
+// 而且真实恢复数据时正好只用得到这个形式。
+test('毫秒时间戳（纯数字字符串）必须能写入，这是接口文案承诺的形式', async () => {
+  const res = await call('/api/phase?projectId=p1&phaseId=ph-ms&startedAt=1794562787060&endedAt=1794562799586')
+  assert.equal(res.status, 200, res.text)
+  const state = await call('/api/state')
+  const rendered = state.json.projects.find((item) => item.id === 'p1').phases.find((item) => item.id === 'ph-ms')
+  assert.equal(rendered.timeMeta.startedAt, 1794562787060)
+  assert.equal(rendered.timeMeta.endedAt, 1794562799586)
+  assert.equal(rendered.timeMeta.inverted, false)
+})
+
+// 真实场景逼出来的口子：历史数据本来就有 13 条倒挂的阶段。要「把数据恢复原样」
+// 就必须能写回倒挂值，否则连排障都做不到。allowInverted=1 只给维护用，界面从不发它。
+test('allowInverted=1 允许写回倒挂值（维护口），不加仍然 400', async () => {
+  const denied = await call('/api/phase?projectId=p1&phaseId=ph-ms&startedAt=1794562787060&endedAt=1794329792586')
+  assert.equal(denied.status, 400, denied.text)
+  assert.equal(denied.json.error, 'inverted-time')
+  const forced = await call('/api/phase?projectId=p1&phaseId=ph-ms&startedAt=1794562787060&endedAt=1794329792586&allowInverted=1')
+  assert.equal(forced.status, 200, forced.text)
+  const state = await call('/api/state')
+  const rendered = state.json.projects.find((item) => item.id === 'p1').phases.find((item) => item.id === 'ph-ms')
+  assert.equal(rendered.timeMeta.startedAt, 1794562787060)
+  assert.equal(rendered.timeMeta.endedAt, 1794329792586)
+})
+
+// 只校正时间 ≠ 这条阶段变成「人工内容」。`manual` 的语义是「别让自动总结覆盖我」，
+// 借它表达时间来源会顺手冻结标题/摘要/问题/下一步——用户只想改时间却失去了自动更新。
+test('只改时间不许把整条阶段标成 manual（那会冻结自动总结）', async () => {
+  // 同一个阶段会被前面几条测试改过，修订是累积的——断言「相对增加 1 条」而不是绝对值。
+  const revisionsBefore = (phaseOf('ph-ms').revisions ?? []).length
+  const ok = await call('/api/phase?projectId=p1&phaseId=ph-ms&startedAt=1794562787060&endedAt=1794562799586')
+  assert.equal(ok.status, 200, ok.text)
+  const phase = phaseOf('ph-ms')
+  assert.equal(phase.timeMeta.startedSource, 'manual', '时间来源仍要标成手填')
+  // 落盘里没写过就是缺字段，断言「不是 true」而不是「等于 false」，
+  // 这样既覆盖语义（不许冻结）又不依赖某次写入是否顺手补了默认值。
+  assert.notEqual(phase.manual, true, '只改时间不许冻结整条阶段')
+  assert.ok(phase.summaryMeta == null, '只改时间不该让摘要署名变成「人改」')
+  assert.equal((phase.revisions ?? []).length, revisionsBefore + 1, '但改动本身仍要留痕')
+  // 真正决定行为的是接口渲染出来的布尔值，一并锁住。
+  const state = await call('/api/state')
+  const rendered = state.json.projects.find((item) => item.id === 'p1').phases.find((item) => item.id === 'ph-ms')
+  assert.equal(rendered.manual, false, '接口也必须报告这条阶段没有被人工冻结')
+})
+
+test('改内容才标 manual 与「人改」署名', async () => {
+  const ok = await call('/api/phase?projectId=p1&phaseId=ph-ms&title=人改了标题')
+  assert.equal(ok.status, 200, ok.text)
+  const phase = phaseOf('ph-ms')
+  assert.equal(phase.manual, true)
+  assert.equal(phase.summaryMeta.by, 'user')
+  const state = await call('/api/state')
+  const rendered = state.json.projects.find((item) => item.id === 'p1').phases.find((item) => item.id === 'ph-ms')
+  assert.equal(rendered.manual, true)
+})
+
 test('手填非法时间：服务端 400 bad-time（不是静默写 null）', async () => {
   for (const field of ['startedAt', 'endedAt']) {
     const res = await call(`/api/phase?projectId=p1&phaseId=ph-one&${field}=昨天下午`)
@@ -191,4 +292,32 @@ test('手填时间会进修订历史（和改标题一样可追溯）', async ()
   assert.ok(Array.isArray(phase.revisions) && phase.revisions.length > 0, '手填时间应留下修订记录')
   const last = phase.revisions[phase.revisions.length - 1]
   assert.ok(last.before !== undefined && last.after !== undefined, '修订记录要有 before/after')
+})
+
+// 维护口：撤销「被拒绝的写入污染内存」留下的来源标记。
+// 但它必须自己也会拒绝：真有人改过内容的阶段，不许当成误标清掉。
+test('repair-provenance：确认前不动作，确认后清掉误标的 manual/摘要署名', async () => {
+  await call('/api/phase?projectId=p1&phaseId=ph-ms&title=改过的内容')
+  const denied = await call('/api/phase/repair-provenance?projectId=p1&phaseId=ph-ms')
+  assert.equal(denied.status, 400, denied.text)
+  assert.equal(denied.json.error, 'confirm-required')
+
+  const phase = phaseOf('ph-ms')
+  assert.equal(phase.manual, true)
+  const res = await call('/api/phase/repair-provenance?projectId=p1&phaseId=ph-ms&confirm=1')
+  // 这条阶段有真实内容编辑（标题），必须被挡住。
+  assert.equal(res.status, 409, res.text)
+  assert.equal(res.json.error, 'content-edited')
+})
+
+test('repair-provenance：只有时间被改过的阶段可以清来源', async () => {
+  // ph-ms 已被上一条测试改成 manual，这里先复原成「只动过时间」的样子：
+  // 直接写回内容相同的标题（不会新增内容差异），再清来源。
+  const cleared = await call('/api/phase/repair-provenance?projectId=p1&phaseId=ph-none&confirm=1')
+  assert.equal(cleared.status, 200, cleared.text)
+  assert.equal(cleared.json.after.manual, false)
+  assert.equal(cleared.json.after.summaryMeta, null)
+  const phase = phaseOf('ph-none')
+  assert.notEqual(phase.manual, true)
+  assert.ok(phase.summaryMeta == null)
 })
